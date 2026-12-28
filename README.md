@@ -82,7 +82,8 @@ Measured standing in town on the earlier game build 27491293, MetalFX Quality:
 ## Requirements
 
 - A Mac with Apple Silicon (M1 or newer), macOS 13 or newer
-- Path of Exile 2 from **Steam**
+- Path of Exile 2 from **Steam** (for the client from the game's website, see
+  [Standalone client](#standalone-client-not-steam))
 - Tested so far on one Mac, a 16" MacBook Pro with M3 Max. Every part uses only Metal features all Apple Silicon
   GPUs have, but the gain on other chips is unmeasured; see [Help test other Macs](#help-test-other-macs).
 
@@ -179,11 +180,45 @@ read the visible height of a notched screen. The kernels are independent reimple
 math (blur, resample, depth-aware upsample); they recognise the game's shaders by hash and contain none of the game's
 code. Details: **[docs/how-it-works.md](docs/how-it-works.md)**.
 
+## Standalone client (not Steam)
+
+This is for the Path of Exile 2 client you download from the game's website. It needs its own small app, which you build
+yourself. The app starts the game with boost and then closes. It doesn't use Steam.
+
+1. Start the game once the normal way, so it can download and update. Then quit it.
+2. Run `make standalone`. It needs Apple's command line tools (`xcode-select --install`).
+3. Move `build/PoE2 Boost (Standalone).app` to **Applications**. Open it each time you want to play with boost.
+
+**After a game update,** the game restarts itself without boost. Quit the game and open the app again.
+
+**To turn parts off,** create or edit `~/Library/Application Support/poe2-mac-boost/settings.json`, then restart the game
+through the app. Without this file, every part is on. A part you leave out of the file is also on. This example turns off
+only the notch fix:
+
+```json
+{
+  "enabled": true,
+  "concurrent_compute": true,
+  "notch": false,
+  "small_passes": true,
+  "merge_passes": true
+}
+```
+
+`enabled` is the master switch. [Using it](#using-it) says what the other parts do.
+
+**To remove it:**
+
+1. If the notch fix was on, set `"enabled": false` and start the game once through the app. This puts your original
+   resolution back.
+2. Quit the game and delete the app.
+
 ## Building from source
 
 ```sh
 make test    # the tests
 make app     # build/PoE2 Mac Boost.app
+make standalone  # build/PoE2 Boost (Standalone).app
 make dmg     # build/PoE2-Mac-Boost-<VERSION>.dmg  (VERSION is set in the Makefile)
 ```
 

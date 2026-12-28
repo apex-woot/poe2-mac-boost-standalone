@@ -9,7 +9,7 @@ FRAMEWORKS := -framework Foundation -framework Metal -framework AppKit -framewor
 CONTROLLER ?= ../poe2-mac-gamepad
 SHARED := app/SteamVDF.h app/SteamVDF.m app/SharedLaunch.h app/SharedLaunch.m scripts/launch.zsh scripts/launch.c tests/test_shared_launch.m tests/test_launcher.sh tests/print_env.c tests/steam_spawn.c
 
-.PHONY: all app dmg test compute-test passes-test smoke launcher-test installer-test shared-check clean
+.PHONY: all app standalone dmg test compute-test passes-test smoke launcher-test installer-test standalone-test shared-check clean
 all: app
 
 build build/test:
@@ -133,7 +133,14 @@ shared-check:
 installer-test: build/app-bin build/launch scripts/launch.zsh tests/test_installer.sh
 	tests/test_installer.sh
 
-test: build/test/test_shared_launch build/test/test_settings build/test/test_notchrec build/test/test_builds shared-check smoke compute-test passes-test launcher-test installer-test
+# The standalone client's launcher, with print_env in place of open, on a temp home.
+build/test/standalone: scripts/standalone.c | build/test
+	clang $(ARCH) -O2 -Wall -Wextra -Werror -DOPEN='"$(CURDIR)/build/test/print_env"' -o $@ scripts/standalone.c -framework CoreFoundation
+
+standalone-test: build/test/standalone build/test/print_env tests/test_standalone.sh
+	tests/test_standalone.sh
+
+test: build/test/test_shared_launch build/test/test_settings build/test/test_notchrec build/test/test_builds shared-check smoke compute-test passes-test launcher-test installer-test standalone-test
 	build/test/test_shared_launch
 	build/test/test_settings
 	build/test/test_notchrec
@@ -165,6 +172,21 @@ app: build/libpoe2boost.dylib build/app-bin build/AppIcon.icns app/Info.plist bu
 	strip -S "$(APP)/Contents/Resources/libpoe2boost.dylib"  # the shipped copy: no debug symbols (they carry this machine's paths)
 	codesign -f -s - "$(APP)/Contents/Resources/libpoe2boost.dylib"
 	codesign -f -s - "$(APP)"
+
+# The app for the standalone (not Steam) client: starts the game with the library inside it, installs nothing.
+STANDALONE := build/PoE2 Boost (Standalone).app
+build/standalone: scripts/standalone.c | build
+	clang $(ARCH) -O2 -Wall -Wextra -Werror -o $@ scripts/standalone.c -framework CoreFoundation
+
+standalone: build/libpoe2boost.dylib build/standalone build/AppIcon.icns app/Info.plist
+	rm -rf "$(STANDALONE)" && mkdir -p "$(STANDALONE)/Contents/MacOS" "$(STANDALONE)/Contents/Resources"
+	sed 's/VERSION/$(VERSION)/g; s/PoE2 Mac Boost/PoE2 Boost (Standalone)/; s/io.github.poe2-mac-boost/&-standalone/' app/Info.plist > "$(STANDALONE)/Contents/Info.plist"
+	plutil -insert LSUIElement -bool true "$(STANDALONE)/Contents/Info.plist"
+	cp build/standalone "$(STANDALONE)/Contents/MacOS/PoE2 Boost (Standalone)"
+	cp build/libpoe2boost.dylib build/AppIcon.icns "$(STANDALONE)/Contents/Resources/"
+	strip -S "$(STANDALONE)/Contents/Resources/libpoe2boost.dylib"
+	codesign -f -s - "$(STANDALONE)/Contents/Resources/libpoe2boost.dylib"
+	codesign -f -s - "$(STANDALONE)"
 
 # The download: a disk image with the app and a link to Applications.
 dmg: app
