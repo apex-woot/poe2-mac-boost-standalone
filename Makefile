@@ -37,6 +37,9 @@ build/test/test_notchrec: tests/test_notchrec.c src/notchrec.c src/notchrec.h | 
 build/test/test_builds: tests/test_builds.c src/builds.c src/builds.h | build/test
 	clang $(ARCH) -O2 -Wall -Wextra -Werror -Isrc -o $@ tests/test_builds.c src/builds.c
 
+build/test/test_frames: tests/test_frames.m src/diag.m src/diag.h src/hooks.m src/hooks.h src/log.h | build/test
+	clang $(ARCH) -O2 -Wall -Wextra -Werror -fobjc-arc -Isrc -o $@ tests/test_frames.m src/hooks.m -framework AppKit -framework Metal -framework QuartzCore -framework IOKit
+
 # Load-path smoke test: a hardened host with the game's bundle id must load the library and log it; a host with
 # another bundle id must be left alone.
 build/test/host_%: tests/fake_host.c | build/test
@@ -152,11 +155,12 @@ build/test/host_relaunch: tests/host_relaunch.m | build/test
 relaunch-test: build/libpoe2boost.dylib build/test/librecorder.dylib build/test/host_relaunch tests/test_relaunch.sh
 	tests/test_relaunch.sh
 
-test: build/test/test_shared_launch build/test/test_settings build/test/test_notchrec build/test/test_builds shared-check smoke compute-test passes-test launcher-test installer-test standalone-test relaunch-test
+test: build/test/test_shared_launch build/test/test_settings build/test/test_notchrec build/test/test_builds build/test/test_frames shared-check smoke compute-test passes-test launcher-test installer-test standalone-test relaunch-test
 	build/test/test_shared_launch
 	build/test/test_settings
 	build/test/test_notchrec
 	build/test/test_builds
+	build/test/test_frames
 
 # The app (the download): the library and launcher inside; it installs them and sets Steam's launch option. It builds
 # the notch record and build list (plain C) with the app, never the library's Metal code.

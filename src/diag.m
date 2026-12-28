@@ -5,10 +5,12 @@
 #include <IOKit/IOKitLib.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <math.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #import "diag.h"
 #import "hooks.h"
 #import "log.h"
@@ -167,13 +169,16 @@ static void log_settings_changes(void) {
 }
 
 // ---- How the game runs: frames, GPU time, GPU errors --------------------------------------------------------------
-// Frames are counted all the time (one lock per frame). GPU time and GPU errors need a completion handler on each command
+// Frames are counted and timed all the time (one lock per frame). GPU time and GPU errors need a completion handler on each command
 // buffer, which costs the game's thread about 3 µs a command buffer (Metal allocates for it), so they are sampled: for
 // SAMPLE_SECS every HEALTH_EVERY seconds, and once soon after launch. Averaged, about 0.01% of a frame.
 
 static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
 static _Atomic bool sampling;
 static unsigned long n_frames, n_cbs, n_errors;  // n_cbs, n_errors: in samples only
+enum { FT_BINS = 346 };  // frame times from 1 ms to 1 s in steps of 2%: bin = 50 ln(ms)
+static uint32_t ft_hist[FT_BINS];
+static uint64_t last_present;
 static double gpu_busy, gpu_last_end;  // seconds of GPU time in samples (overlaps counted once), end of the latest command buffer
 static _Atomic unsigned long last_w, last_h;  // a recent presented drawable's size
 static IMP o_commit, o_add_done, o_present, o_present_t, o_present_d;
@@ -209,6 +214,10 @@ static void h_commit(id cb, SEL s) {
 static void count_frame(id drawable) {
     os_unfair_lock_lock(&lk);
     const unsigned long n = n_frames++;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const double ms = (now - last_present) / 1e6;
+    if (last_present && ms <= 1000) ft_hist[ms > 1 ? (int)(50 * log(ms)) : 0]++;  // longer: the game wasn't presenting
+    last_present = now;
     os_unfair_lock_unlock(&lk);
     if (n % 64 == 0 && [drawable respondsToSelector:@selector(texture)]) {  // the size, now and then
         id<MTLTexture> t = [(id<CAMetalDrawable>)drawable texture];
@@ -260,12 +269,13 @@ static double footprint_gb(void) {
     return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS ? vi.phys_footprint / 1073741824.0 : -1;
 }
 
-typedef struct { double t, busy; unsigned long frames, cbs, errors, small, merged, conc; } snap_t;
+typedef struct { double t, busy; unsigned long frames, cbs, errors, small, merged, conc; uint32_t ft[FT_BINS]; } snap_t;
 static snap_t snap(void) {
     snap_t s;
     s.t = CACurrentMediaTime();
     os_unfair_lock_lock(&lk);
     s.busy = gpu_busy, s.frames = n_frames, s.cbs = n_cbs, s.errors = n_errors;
+    memcpy(s.ft, ft_hist, sizeof s.ft);
     os_unfair_lock_unlock(&lk);
     s.small = atomic_load(&diag_small_passes), s.merged = atomic_load(&diag_merged_passes), s.conc = atomic_load(&diag_concurrent_encoders);
     return s;
@@ -281,6 +291,23 @@ static void log_window(void) {  // main thread
         return;
     }
 }
+// Frame times between two snapshots, each to within 1%. A hitch is a frame over twice the median and over 25 ms.
+static void frame_times(char *out, size_t size, const snap_t *a, const snap_t *b) {
+    unsigned long total = 0, seen = 0, hitches = 0;
+    double median = 0, p99 = 0, worst = 0;
+    for (int i = 0; i < FT_BINS; i++) total += b->ft[i] - a->ft[i];
+    for (int i = 0; i < FT_BINS; i++) {
+        const uint32_t n = b->ft[i] - a->ft[i];
+        if (!n) continue;
+        const double ms = exp((i + 0.5) / 50);
+        seen += n;
+        if (!median && seen * 2 >= total) median = ms;
+        if (!p99 && seen * 100 >= total * 99) p99 = ms;
+        if (median && ms > 2 * median && ms > 25) hitches += n;
+        worst = ms;
+    }
+    snprintf(out, size, "frame time median %.1f / 99%% %.1f / worst %.1f ms, %lu hitches", median, p99, worst, hitches);
+}
 // what: "health" (since the last health line) or "session". a..b: the whole period (fps, the parts); g: frames and seconds the GPU was sampled.
 static void log_health(const char *what, snap_t a, snap_t b, double g_secs, unsigned long g_frames, double g_busy, unsigned long g_cbs) {
     const double secs = b.t - a.t;
@@ -295,9 +322,11 @@ static void log_health(const char *what, snap_t a, snap_t b, double g_secs, unsi
         boost_log("boost: %s (%.1f min): no frames presented, GPU errors %lu, memory %.1f GB", what, secs / 60, b.errors, footprint_gb());
         return;
     }
-    boost_log("boost: %s (%.1f min): %.1f fps, %s, small passes %.1f / merged %.1f / concurrent compute %.1f per frame, "
+    char ft[120];
+    frame_times(ft, sizeof ft, &a, &b);
+    boost_log("boost: %s (%.1f min): %.1f fps, %s, %s, small passes %.1f / merged %.1f / concurrent compute %.1f per frame, "
               "GPU errors %lu, memory %.1f GB, thermal %s, Low Power Mode %s",
-              what, secs / 60, f / secs, gpu, (double)(b.small - a.small) / f, (double)(b.merged - a.merged) / f,
+              what, secs / 60, f / secs, ft, gpu, (double)(b.small - a.small) / f, (double)(b.merged - a.merged) / f,
               (double)(b.conc - a.conc) / f, b.errors, footprint_gb(), thermal_name(pi.thermalState), pi.lowPowerModeEnabled ? "on" : "off");
 }
 
