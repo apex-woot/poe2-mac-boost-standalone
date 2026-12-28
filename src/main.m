@@ -2,10 +2,12 @@
 // DYLD_INSERT_LIBRARIES by the shared launcher. No game file is modified.
 //
 // Kill switch: turn off "Boost" in the app's Settings window (settings.json).
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,7 @@
 #ifdef BOOST_DEV
 #import "dev.h"
 #endif
+#import "hooks.h"
 #import "log.h"
 #import "metal.h"
 #import "notch.h"
@@ -95,6 +98,27 @@ static bool in_game(void) {
     return id && CFStringCompare(id, CFSTR(GAME_BUNDLE_ID), 0) == kCFCompareEqualTo;
 }
 
+// The standalone client restarts itself after an update: it opens the new copy, which replaces the installed app and
+// opens that. The opened app gets this process's environment with the configuration's on top, so put this library
+// back into DYLD_INSERT_LIBRARIES there.
+typedef void (*open_app_fn)(id, SEL, NSURL *, NSWorkspaceOpenConfiguration *, id);
+static _Atomic(open_app_fn) real_open_app;
+static void my_open_app(id self, SEL sel, NSURL *url, NSWorkspaceOpenConfiguration *config, id done) {
+    Dl_info di;
+    if (config && url && [[NSBundle bundleWithURL:url].bundleIdentifier isEqualToString:@GAME_BUNDLE_ID] &&
+        dladdr((const void *)my_open_app, &di) && di.dli_fname && di.dli_fname[0] == '/' && !strchr(di.dli_fname, ':') &&
+        !access(di.dli_fname, R_OK)) {  // a missing library would stop the game from starting
+        config = [config copy];  // the caller's stays as it is
+        NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:config.environment];
+        const char *own = getenv("DYLD_INSERT_LIBRARIES");
+        NSString *others = env[@"DYLD_INSERT_LIBRARIES"] ?: (own ? @(own) : @""), *lib = @(di.dli_fname);
+        env[@"DYLD_INSERT_LIBRARIES"] = others.length ? [NSString stringWithFormat:@"%@:%@", others, lib] : lib;
+        config.environment = env;
+        boost_log("boost: the game is restarting itself; boost goes with it");
+    }
+    atomic_load_explicit(&real_open_app, memory_order_acquire)(self, sel, url, config, done);
+}
+
 // Hashes the game's executable off the main thread and logs whether this build has been tested. Warning only.
 static void check_build(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -108,9 +132,12 @@ static void check_build(void) {
 
 static void __attribute__((constructor)) boot(void) {
     if (!in_game()) return;
-    // Loaded twice: the first copy does the work.
-    if (getenv("POE2_BOOST_ACTIVE")) return;
-    setenv("POE2_BOOST_ACTIVE", "1", 1);
+    // Loaded twice: the first copy does the work. The mark is the process id, because a restarted game inherits it.
+    char pid[16];
+    snprintf(pid, sizeof pid, "%d", getpid());
+    const char *active = getenv("POE2_BOOST_ACTIVE");
+    if (active && !strcmp(active, pid)) return;
+    setenv("POE2_BOOST_ACTIVE", pid, 1);
     drop_self_from_env();  // keep this library out of processes the game starts
     log_open();
     boost_log("poe2-mac-boost %s loaded", VERSION);
@@ -121,6 +148,7 @@ static void __attribute__((constructor)) boot(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ diag_start(settings, false); });
         return;
     }
+    boost_swap(NSWorkspace.class, @selector(openApplicationAtURL:configuration:completionHandler:), (IMP)my_open_app, (IMP *)&real_open_app);
     notch_start(settings.notch);  // before the game reads its config
     boost_metal_early(settings);  // now: before the game makes its first textures and pipelines
     dispatch_async(dispatch_get_main_queue(), ^{ boost_metal_start(settings); check_build(); diag_start(settings, true); });

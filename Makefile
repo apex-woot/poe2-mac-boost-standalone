@@ -9,7 +9,7 @@ FRAMEWORKS := -framework Foundation -framework Metal -framework AppKit -framewor
 CONTROLLER ?= ../poe2-mac-gamepad
 SHARED := app/SteamVDF.h app/SteamVDF.m app/SharedLaunch.h app/SharedLaunch.m scripts/launch.zsh scripts/launch.c tests/test_shared_launch.m tests/test_launcher.sh tests/print_env.c tests/steam_spawn.c
 
-.PHONY: all app standalone dmg test compute-test passes-test smoke launcher-test installer-test standalone-test shared-check clean
+.PHONY: all app standalone dmg test compute-test passes-test smoke launcher-test installer-test standalone-test relaunch-test shared-check clean
 all: app
 
 build build/test:
@@ -140,7 +140,19 @@ build/test/standalone: scripts/standalone.c | build/test
 standalone-test: build/test/standalone build/test/print_env tests/test_standalone.sh
 	tests/test_standalone.sh
 
-test: build/test/test_shared_launch build/test/test_settings build/test/test_notchrec build/test/test_builds shared-check smoke compute-test passes-test launcher-test installer-test standalone-test
+# The client restarting itself after an update: boost goes with it. A recorder stands in for the real open.
+build/test/librecorder.dylib: tests/host_relaunch.m | build/test
+	clang $(ARCH) -Wall -Wextra -Werror -fobjc-arc -DRECORDER -dynamiclib -o $@ tests/host_relaunch.m -framework AppKit
+	codesign -f -s - $@
+build/test/host_relaunch: tests/host_relaunch.m | build/test
+	printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.GGG.PathOfExile2</string></dict></plist>' > $@.plist
+	clang $(ARCH) -Wall -Wextra -Werror -fobjc-arc -o $@ tests/host_relaunch.m -framework AppKit -Wl,-sectcreate,__TEXT,__info_plist,$@.plist
+	codesign -f -s - -o runtime --entitlements tests/game-entitlements.plist $@
+
+relaunch-test: build/libpoe2boost.dylib build/test/librecorder.dylib build/test/host_relaunch tests/test_relaunch.sh
+	tests/test_relaunch.sh
+
+test: build/test/test_shared_launch build/test/test_settings build/test/test_notchrec build/test/test_builds shared-check smoke compute-test passes-test launcher-test installer-test standalone-test relaunch-test
 	build/test/test_shared_launch
 	build/test/test_settings
 	build/test/test_notchrec

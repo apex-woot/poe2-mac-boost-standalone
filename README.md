@@ -189,7 +189,9 @@ yourself. The app starts the game with boost and then closes. It doesn't use Ste
 2. Run `make standalone`. It needs Apple's command line tools (`xcode-select --install`).
 3. Move `build/PoE2 Boost (Standalone).app` to **Applications**. Open it each time you want to play with boost.
 
-**After a game update,** the game restarts itself without boost. Quit the game and open the app again.
+**After a game update,** the game restarts itself, and boost should load again in the restarted game. This has not been
+seen working across a real game update yet. To check, look in `~/Library/Logs/poe2-mac-boost.log`.
+The restart should add two new "loaded" lines. If they aren't there, quit the game and open the app again.
 
 **To turn parts off,** create or edit `~/Library/Application Support/poe2-mac-boost/settings.json`, then restart the game
 through the app. Without this file, every part is on. A part you leave out of the file is also on. This example turns off

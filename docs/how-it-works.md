@@ -24,6 +24,11 @@ library gets loaded twice, the first copy works and the second returns. The firs
 `DYLD_INSERT_LIBRARIES` (and only that entry, so Steam's overlay stays), so processes the game starts don't inherit
 it.
 
+The standalone client restarts itself after an update: it opens the new copy through `NSWorkspace`, and that copy
+replaces the installed app and opens it. The library swaps that `NSWorkspace` method and, only when the app being opened
+has the game's bundle id, adds itself back to `DYLD_INSERT_LIBRARIES`. This has not been seen working across a real game
+update yet.
+
 ### Sharing the launch option with PoE2 Mac Controller
 
 Steam allows one launch option per game, but both projects need it. So the launcher is the same file in both projects
