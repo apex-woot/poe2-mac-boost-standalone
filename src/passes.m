@@ -54,6 +54,8 @@ static id<MTLDepthStencilState> default_ds;
     __weak id<MTLRenderCommandEncoder> merge_enc;       // the encoder whose next endEncoding is deferred
     NSString *open_sig;                                 // its attachments
     id<MTLComputeCommandEncoder> cenc;                  // compute encoder holding converted passes, still open
+    bool unretained;                                    // the game's buffer does not retain what it uses (parts always do)
+    NSMutableArray *views;                              // then: our texture views it uses, until the GPU is done (h_commit)
 }
 @end
 @implementation BoostSplit
@@ -83,7 +85,9 @@ static id adopt(id q, id cb) {
     id<MTLCommandQueue> eq = engine;
     if (!eq && [[(id<MTLCommandQueue>)q label] isEqualToString:@"Engine Command Queue"]) engine = eq = q;
     if (q != eq) return cb;
-    objc_setAssociatedObject(cb, K_SPLIT, [BoostSplit new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    BoostSplit *st = [BoostSplit new];
+    st->unretained = ![(id<MTLCommandBuffer>)cb retainedReferences];
+    objc_setAssociatedObject(cb, K_SPLIT, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return cb;
 }
 static id h_cb(id q, SEL s) { return adopt(q, ((id (*)(id, SEL))ORIG(o_cb))(q, s)); }
@@ -139,12 +143,12 @@ static int p2c_kernel_of(id pso) {
         if (h == p2c_kinds[i].fs) return k_kind[i] ? i : -1;
     return -1;
 }
-static id<MTLTexture> p2c_view(id<MTLTexture> t, NSUInteger level, NSUInteger slice) {
+BOOST_RETAINED static id<MTLTexture> p2c_view(id<MTLTexture> t, NSUInteger level, NSUInteger slice) {
     if (level == 0 && slice == 0 && t.textureType == MTLTextureType2D) return t;
     os_unfair_lock_lock(&p2c_lk);
     // A view holds its parent texture, so the weak key never let go and every texture that ever had a view stayed
     // alive: GPU memory grew to ~60 GB over a play session. The cache is emptied every 2 s; views are cheap to remake
-    // and command buffers in flight hold the ones they use.
+    // and command buffers in flight hold the ones they use (one without retained references: BoostSplit.views).
     static uint64_t cleared;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (now - cleared > 2000000000ull) {
@@ -153,7 +157,7 @@ static id<MTLTexture> p2c_view(id<MTLTexture> t, NSUInteger level, NSUInteger sl
     }
     NSMutableDictionary *m = [p2c_views objectForKey:t];
     if (!m) {
-        m = [NSMutableDictionary dictionary];
+        m = [NSMutableDictionary new];  // not autoreleased: it would hold the views, and they their textures
         [p2c_views setObject:m forKey:t];
     }
     NSNumber *key = @(level << 16 | slice);
@@ -192,6 +196,17 @@ BOOST_RETAINED static id h_newtex(id dv, SEL s, MTLTextureDescriptor *d) {
     return ((newtex_fn)ORIG(o_newtex))(dv, s, d ? writable(d) : d);
 }
 
+// What a pass binds is recorded inside the proxy, without allocating. A pass that binds more than fits opens its real
+// render pass there and then (materialize), and the rest goes straight to it.
+enum { P2C_BINDS = 16, P2C_USES = 16, P2C_BYTES = 512 };
+typedef struct {
+    id buf;           // nil: bytes, or no buffer
+    NSUInteger off, at;
+    uint16_t pos, room, len;  // this slot's part of the proxy's bytes, and how much of it the last set…Bytes: used
+    bool vertex, is_bytes;
+} P2CBind;
+typedef struct { id res; MTLResourceUsage usage; MTLRenderStages stages; } P2CUse;
+
 @interface BoostPassProxy : NSProxy {
 @public
     id cb;
@@ -209,8 +224,9 @@ BOOST_RETAINED static id h_newtex(id dv, SEL s, MTLTextureDescriptor *d) {
     MTLTriangleFillMode fill; bool has_fill;
     float bias[3]; bool has_bias;
     MTLDepthClipMode clip; bool has_clip;
-    NSMutableDictionary *vbuf, *fbuf;  // index -> @[buffer or NSNull, offset] or NSData
-    NSMutableArray *uses;              // @[resource, usage, stages]
+    P2CBind binds[P2C_BINDS]; int n_binds;  // one per stage and index, the last binding
+    P2CUse uses[P2C_USES]; int n_uses;      // in the order of the calls
+    uint8_t bytes[P2C_BYTES]; NSUInteger n_bytes;
     P2CPass vpass;
 }
 @end
@@ -219,23 +235,46 @@ BOOST_RETAINED static id h_newtex(id dv, SEL s, MTLTextureDescriptor *d) {
     return real ? [real methodSignatureForSelector:s] : [p2c_render_class instanceMethodSignatureForSelector:s];
 }
 - (BOOL)respondsToSelector:(SEL)s { return [p2c_render_class instancesRespondToSelector:s]; }
-static void p2c_bind(id<MTLRenderCommandEncoder> e, NSDictionary *m, bool vertex) {
-    for (NSNumber *i in m) {
-        id v = m[i];
-        const NSUInteger at = i.unsignedIntegerValue;
-        if ([v isKindOfClass:[NSData class]]) {
-            if (vertex) [e setVertexBytes:[v bytes] length:[v length] atIndex:at];
-            else [e setFragmentBytes:[v bytes] length:[v length] atIndex:at];
-        } else {
-            id<MTLBuffer> b = v[0] == [NSNull null] ? nil : v[0];
-            if (vertex) [e setVertexBuffer:b offset:[v[1] unsignedIntegerValue] atIndex:at];
-            else [e setFragmentBuffer:b offset:[v[1] unsignedIntegerValue] atIndex:at];
-        }
+static P2CBind *p2c_find(BoostPassProxy *p, bool vertex, NSUInteger at) {
+    for (int i = 0; i < p->n_binds; i++)
+        if (p->binds[i].at == at && p->binds[i].vertex == vertex) return &p->binds[i];
+    return NULL;
+}
+static P2CBind *p2c_slot(BoostPassProxy *p, bool vertex, NSUInteger at) {  // NULL: full
+    P2CBind *b = p2c_find(p, vertex, at);
+    if (b || p->n_binds == P2C_BINDS) return b;
+    b = &p->binds[p->n_binds++];
+    b->at = at;
+    b->vertex = vertex;
+    return b;
+}
+// Both false when it does not fit: the caller opens the real pass and binds there.
+static bool p2c_set_buffer(BoostPassProxy *p, bool vertex, id buf, NSUInteger off, NSUInteger at) {
+    P2CBind *b = p2c_slot(p, vertex, at);
+    if (!b) return false;
+    b->buf = buf;
+    b->off = off;
+    b->is_bytes = false;
+    return true;
+}
+static bool p2c_set_bytes(BoostPassProxy *p, bool vertex, const void *src, NSUInteger n, NSUInteger at) {
+    P2CBind *b = p2c_slot(p, vertex, at);
+    if (!b) return false;
+    if (n > b->room) {
+        if (n > P2C_BYTES - p->n_bytes) return false;
+        b->pos = (uint16_t)p->n_bytes;
+        b->room = (uint16_t)n;
+        p->n_bytes += n;
     }
+    memcpy(p->bytes + b->pos, src, n);
+    b->len = (uint16_t)n;
+    b->buf = nil;
+    b->is_bytes = true;
+    return true;
 }
 // Open the real render pass and replay the recorded state (after a dispatch: load what it wrote).
 - (void)materialize {
-    if (real) return;
+    if (real || !desc) return;  // no desc: the pass has ended
     flush(st);
     MTLRenderPassDescriptor *d = desc;
     if (drew) {
@@ -254,9 +293,15 @@ static void p2c_bind(id<MTLRenderCommandEncoder> e, NSDictionary *m, bool vertex
     if (has_fill) [e setTriangleFillMode:fill];
     if (has_bias) [e setDepthBias:bias[0] slopeScale:bias[1] clamp:bias[2]];
     if (has_clip) [e setDepthClipMode:clip];
-    p2c_bind(e, vbuf, true);
-    p2c_bind(e, fbuf, false);
-    for (NSArray *u in uses) [e useResource:u[0] usage:[u[1] unsignedIntegerValue] stages:[u[2] unsignedIntegerValue]];
+    for (int i = 0; i < n_binds; i++) {
+        const P2CBind *b = &binds[i];
+        if (b->is_bytes) {
+            if (b->vertex) [e setVertexBytes:bytes + b->pos length:b->len atIndex:b->at];
+            else [e setFragmentBytes:bytes + b->pos length:b->len atIndex:b->at];
+        } else if (b->vertex) [e setVertexBuffer:b->buf offset:b->off atIndex:b->at];
+        else [e setFragmentBuffer:b->buf offset:b->off atIndex:b->at];
+    }
+    for (int i = 0; i < n_uses; i++) [e useResource:uses[i].res usage:uses[i].usage stages:uses[i].stages];
 }
 - (void)forwardInvocation:(NSInvocation *)inv {
     [self materialize];
@@ -273,22 +318,29 @@ static void p2c_bind(id<MTLRenderCommandEncoder> e, NSDictionary *m, bool vertex
 - (void)setTriangleFillMode:(MTLTriangleFillMode)m { FWD_OR((fill = m, has_fill = true), [real setTriangleFillMode:m]) }
 - (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c { FWD_OR((bias[0] = b, bias[1] = s, bias[2] = c, has_bias = true), [real setDepthBias:b slopeScale:s clamp:c]) }
 - (void)setDepthClipMode:(MTLDepthClipMode)m { FWD_OR((clip = m, has_clip = true), [real setDepthClipMode:m]) }
-- (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { FWD_OR((vbuf[@(i)] = @[b ?: [NSNull null], @(o)]), [real setVertexBuffer:b offset:o atIndex:i]) }
-- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { FWD_OR(vbuf[@(i)] = [NSData dataWithBytes:p length:n], [real setVertexBytes:p length:n atIndex:i]) }
-- (void)setFragmentBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { FWD_OR((fbuf[@(i)] = @[b ?: [NSNull null], @(o)]), [real setFragmentBuffer:b offset:o atIndex:i]) }
-- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { FWD_OR(fbuf[@(i)] = [NSData dataWithBytes:p length:n], [real setFragmentBytes:p length:n atIndex:i]) }
-- (void)useResource:(id)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s { FWD_OR(([uses addObject:@[r, @(u), @(s)]]), [real useResource:r usage:u stages:s]) }
-- (void)useResource:(id)r usage:(MTLResourceUsage)u { FWD_OR(([uses addObject:@[r, @(u), @(MTLRenderStageVertex | MTLRenderStageFragment)]]), [real useResource:r usage:u]) }
+// Recorded while it fits (rec is true then), else the real pass gets it.
+#define REC_OR(rec, call) if (!real && (rec)) return; [self materialize]; call;
+- (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { REC_OR(p2c_set_buffer(self, true, b, o, i), [real setVertexBuffer:b offset:o atIndex:i]) }
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REC_OR(p2c_set_bytes(self, true, p, n, i), [real setVertexBytes:p length:n atIndex:i]) }
+- (void)setFragmentBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { REC_OR(p2c_set_buffer(self, false, b, o, i), [real setFragmentBuffer:b offset:o atIndex:i]) }
+- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REC_OR(p2c_set_bytes(self, false, p, n, i), [real setFragmentBytes:p length:n atIndex:i]) }
+- (bool)recordUse:(id)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
+    if (n_uses == P2C_USES) return false;
+    uses[n_uses++] = (P2CUse){r, u, s};
+    return true;
+}
+- (void)useResource:(id)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s { REC_OR([self recordUse:r usage:u stages:s], [real useResource:r usage:u stages:s]) }
+- (void)useResource:(id)r usage:(MTLResourceUsage)u { REC_OR(([self recordUse:r usage:u stages:MTLRenderStageVertex | MTLRenderStageFragment]), [real useResource:r usage:u]) }
 - (void)setLabel:(NSString *)l { if (real) [real setLabel:l]; }
 - (NSString *)label { return real ? [real label] : nil; }
 - (id<MTLDevice>)device { return [desc.colorAttachments[0].texture device]; }
 // The draw: a dispatch when it is the fullscreen quad of a known shader, else the real pass.
 - (bool)dispatch:(MTLPrimitiveType)t start:(NSUInteger)s count:(NSUInteger)n instances:(NSUInteger)inst {
-    if (real) return false;
+    if (real || !desc) return false;
     const int kd = p2c_kernel_of(pso);
     // Buffer 2 (the kernel's arguments) bound, and not to nil: a null argument buffer would fault the GPU.
-    id fb = fbuf[@2];
-    if (kd < 0 || !fb || ([fb isKindOfClass:[NSArray class]] && fb[0] == [NSNull null]) || !has_vp) return false;
+    const P2CBind *fb = p2c_find(self, false, 2);
+    if (kd < 0 || !fb || (!fb->is_bytes && !fb->buf) || !has_vp) return false;
     if (inst != 1 || s != 0 || !((t == MTLPrimitiveTypeTriangleStrip && n == 4) || (t == MTLPrimitiveTypeTriangle && n == 3))) return false;
     MTLRenderPassColorAttachmentDescriptor *c = desc.colorAttachments[0];
     const NSUInteger lw = MAX(c.texture.width >> c.level, 1u), lh = MAX(c.texture.height >> c.level, 1u);
@@ -303,12 +355,16 @@ static void p2c_bind(id<MTLRenderCommandEncoder> e, NSDictionary *m, bool vertex
     if (!out) return false;
     vpass = (P2CPass){(int32_t)vp.originX, (int32_t)vp.originY, (uint32_t)vp.width, (uint32_t)vp.height};
     kind = kd;
-    [self encodeInto:out];
+    [self encodeInto:out args:fb];
+    if (st->unretained && !st->cur && out != c.texture) {
+        if (!st->views) st->views = [NSMutableArray new];
+        [st->views addObject:out];
+    }
     drew = true;
     diag_count(&diag_small_passes);
     return true;
 }
-- (void)encodeInto:(id<MTLTexture>)out {
+- (void)encodeInto:(id<MTLTexture>)out args:(const P2CBind *)fb {
     if (!st->cenc) {
         flush(st);  // compute_caller is NULL here: this encoder is ours, and compute.m leaves it serial
         st->cenc = ((id (*)(id, SEL))ORIG(o_comp))(target(cb), @selector(computeCommandEncoder));
@@ -322,11 +378,10 @@ static void p2c_bind(id<MTLRenderCommandEncoder> e, NSDictionary *m, bool vertex
         [e setBytes:col length:sizeof col atIndex:0];
         [e dispatchThreads:MTLSizeMake(out.width, out.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     }
-    for (NSArray *u in uses) [e useResource:u[0] usage:MTLResourceUsageRead];
+    for (int i = 0; i < n_uses; i++) [e useResource:uses[i].res usage:MTLResourceUsageRead];
     [e setComputePipelineState:k_kind[kind]];
-    id fb = fbuf[@2];
-    if ([fb isKindOfClass:[NSData class]]) [e setBytes:[fb bytes] length:[fb length] atIndex:2];
-    else [e setBuffer:fb[0] offset:[fb[1] unsignedIntegerValue] atIndex:2];  // never NSNull: dispatch checked
+    if (fb->is_bytes) [e setBytes:bytes + fb->pos length:fb->len atIndex:2];
+    else [e setBuffer:fb->buf offset:fb->off atIndex:2];  // never nil: dispatch checked
     [e setBytes:&vpass length:sizeof vpass atIndex:3];
     [e setTexture:out atIndex:0];
     [e dispatchThreads:MTLSizeMake(vpass.w, vpass.h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -349,7 +404,13 @@ static void p2c_bind(id<MTLRenderCommandEncoder> e, NSDictionary *m, bool vertex
 - (void)endEncoding {
     if (!real && !drew) [self materialize];  // nothing converted (e.g. a clear-only pass)
     if (real) end_real(real);
-    real = nil;
+    // The game's autorelease pool may keep the proxy long after the pass: let go of everything now.
+    real = cb = pso = dss = nil;
+    st = nil;
+    desc = nil;
+    for (int i = 0; i < n_binds; i++) binds[i].buf = nil;
+    for (int i = 0; i < n_uses; i++) uses[i].res = nil;
+    n_binds = n_uses = 0;
 }
 @end
 
@@ -431,9 +492,6 @@ static id h_rend(id cb, SEL s, MTLRenderPassDescriptor *d) {
         p->cb = cb;
         p->st = st;
         p->desc = [d copy];
-        p->vbuf = [NSMutableDictionary dictionary];
-        p->fbuf = [NSMutableDictionary dictionary];
-        p->uses = [NSMutableArray array];
         if (split_at > 0 && ++st->render_passes > split_at) split(cb, st);
         return p;
     }
@@ -548,6 +606,11 @@ static void h_commit(id cb, SEL s) {
     for (MTLCommandBufferHandler b in st->completed)
         ((void (*)(id, SEL, id))done)(last, @selector(addCompletedHandler:), st->cur ? ^(id<MTLCommandBuffer> x) { (void)x; b(game); } : b);
     st->completed = st->scheduled = nil;
+    if (st->views) {  // held by the handler until the GPU is done, however long the game keeps the command buffer
+        NSMutableArray *views = st->views;
+        st->views = nil;
+        ((void (*)(id, SEL, id))done)(cb, @selector(addCompletedHandler:), ^(id<MTLCommandBuffer> x) { (void)x; [views removeAllObjects]; });
+    }
     st->committed = true;  // handlers other hooks add while committing go straight through
     ((void (*)(id, SEL))commit)(cb, @selector(commit));
     for (id<MTLCommandBuffer> p in st->parts) ((void (*)(id, SEL))commit)(p, @selector(commit));
