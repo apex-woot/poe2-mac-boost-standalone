@@ -50,6 +50,7 @@ static const char *shader_src =
     "using namespace metal;\n"
     "vertex float4 fs_tri(uint v [[vertex_id]]) { return float4(v == 1 ? 3.0 : -1.0, v == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n"
     "fragment float4 add_color(constant float4 &c [[buffer(0)]]) { return c; }\n"
+    "fragment float4 sum(constant float4 &a [[buffer(0)]], constant float4 &b [[buffer(1)]], constant float4 &c [[buffer(2)]]) { return a + b + c; }\n"
     // Stands in for the game's shader that the kernel resample_tap replaces: the same arguments and result.
     "struct TexE { ulong va; texture2d<float> t; ulong meta; };\n"
     "struct BufE { constant uint4 *p; ulong id; ulong meta; };\n"
@@ -121,14 +122,14 @@ static void early(id<MTLDevice> dev, bool want) {
 }
 
 // --- the small passes' bookkeeping ------------------------------------------------------------------------------------
-// What reaches Metal: the resources given to useResource, in order, and the last texture view made.
-static void *seen[64];
+// What reaches Metal: the useResource calls, in order, and the last texture view made.
+static struct { void *r; MTLResourceUsage u; MTLRenderStages g; } seen[64];
 static int n_seen, seen_compute;
 static __weak id last_view;
 static IMP o_use_r, o_use_c, o_view;
-static void see(id r) { if (n_seen < 64) seen[n_seen] = (__bridge void *)r; n_seen++; }
-static void w_use_r(id e, SEL s, id r, MTLResourceUsage u, MTLRenderStages g) { see(r); ((void (*)(id, SEL, id, MTLResourceUsage, MTLRenderStages))o_use_r)(e, s, r, u, g); }
-static void w_use_c(id e, SEL s, id r, MTLResourceUsage u) { see(r); seen_compute++; ((void (*)(id, SEL, id, MTLResourceUsage))o_use_c)(e, s, r, u); }
+static void see(id r, MTLResourceUsage u, MTLRenderStages g) { if (n_seen < 64) { seen[n_seen].r = (__bridge void *)r; seen[n_seen].u = u; seen[n_seen].g = g; } n_seen++; }
+static void w_use_r(id e, SEL s, id r, MTLResourceUsage u, MTLRenderStages g) { see(r, u, g); ((void (*)(id, SEL, id, MTLResourceUsage, MTLRenderStages))o_use_r)(e, s, r, u, g); }
+static void w_use_c(id e, SEL s, id r, MTLResourceUsage u) { see(r, u, 0); seen_compute++; ((void (*)(id, SEL, id, MTLResourceUsage))o_use_c)(e, s, r, u); }
 typedef id (*view_fn)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange) __attribute__((ns_returns_retained));
 __attribute__((ns_returns_retained)) static id w_view(id t, SEL s, MTLPixelFormat f, MTLTextureType y, NSRange l, NSRange c) {
     id v = ((view_fn)o_view)(t, s, f, y, l, c);
@@ -191,6 +192,8 @@ static void bookkeeping(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary>
     check(tap != nil, "stand-in for a post shader builds");
     if (!tap) { printf("    %s\n", err.localizedDescription.UTF8String); return; }
     pose_as(tap, p2c_kinds[TAP_KIND].fs);
+    pd.fragmentFunction = [lib newFunctionWithName:@"sum"];
+    id<MTLRenderPipelineState> sum = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
 
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.supportArgumentBuffers = YES;
@@ -237,37 +240,55 @@ static void bookkeeping(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary>
         [e setVertexBuffer:junk offset:0 atIndex:0];  // the other stage's index 0
         [e setFragmentBuffer:b4 offset:0 atIndex:0];
     });
-    // More than the proxy has room for: the bindings that decide the result come last.
-    post(cb, out[3], 0, add, ^(id<MTLRenderCommandEncoder> e) {
-        for (NSUInteger i = 1; i < 31; i++) [e setFragmentBuffer:junk offset:0 atIndex:i];
-        for (NSUInteger i = 0; i < 31; i++) [e setVertexBuffer:junk offset:0 atIndex:i];
+    // More than the proxy has room for. The result is the sum of a buffer and bytes bound first and a last binding.
+    bind_t start = ^(id<MTLRenderCommandEncoder> e) {
         [e setFragmentBuffer:b4 offset:0 atIndex:0];
+        [e setFragmentBytes:pc7 length:16 atIndex:1];
+    };
+    post(cb, out[3], 0, sum, ^(id<MTLRenderCommandEncoder> e) {
+        start(e);
+        for (NSUInteger i = 2; i < 31; i++) [e setFragmentBuffer:junk offset:0 atIndex:i];
+        for (NSUInteger i = 0; i < 31; i++) [e setVertexBuffer:junk offset:0 atIndex:i];
+        [e setFragmentBuffer:b4 offset:0 atIndex:2];
     });
-    post(cb, out[4], 0, add, ^(id<MTLRenderCommandEncoder> e) {
-        for (NSUInteger i = 1; i < 5; i++) [e setFragmentBytes:junk.contents length:1000 atIndex:i];
+    post(cb, out[4], 0, sum, ^(id<MTLRenderCommandEncoder> e) {
+        start(e);
+        for (NSUInteger i = 2; i < 5; i++) [e setFragmentBytes:junk.contents length:1000 atIndex:i];
         for (NSUInteger i = 5; i < 31; i++) [e setFragmentBytes:junk.contents length:60 atIndex:i];
-        [e setFragmentBytes:pc7 length:16 atIndex:0];
+        [e setFragmentBytes:pc7 length:16 atIndex:2];
     });
     NSMutableArray<id<MTLResource>> *many = [NSMutableArray new];
     for (int i = 0; i < 40; i++) [many addObject:[dev newBufferWithLength:16 options:0]];
+    // Usage and stages differ from call to call.
+    MTLResourceUsage (^usage)(NSUInteger) = ^(NSUInteger i) { return i & 1 ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead; };
+    MTLRenderStages (^stages)(NSUInteger) = ^(NSUInteger i) { return i % 3 ? MTLRenderStageFragment : MTLRenderStageVertex; };
     n_seen = 0;
-    post(cb, out[5], 0, tap, ^(id<MTLRenderCommandEncoder> e) {
-        for (id<MTLResource> r in many) [e useResource:r usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-        use(e);
-        [e setFragmentBuffer:ab offset:0 atIndex:2];
+    post(cb, out[5], 0, sum, ^(id<MTLRenderCommandEncoder> e) {
+        start(e);
+        for (NSUInteger i = 0; i < 40; i++) [e useResource:many[i] usage:usage(i) stages:stages(i)];
+        [e setFragmentBuffer:b4 offset:0 atIndex:2];
     });
-    bool order = n_seen == 44 && seen[40] == (__bridge void *)in[0] && seen[43] == (__bridge void *)cbuf;
-    for (int i = 0; order && i < 40; i++) order = seen[i] == (__bridge void *)many[(NSUInteger)i];
-    check(order, "40 useResource calls all reach Metal, in order");
+    bool order = n_seen == 40;
+    for (NSUInteger i = 0; order && i < 40; i++) order = seen[i].r == (__bridge void *)many[i] && seen[i].u == usage(i) && seen[i].g == stages(i);
+    check(order, "40 useResource calls all reach Metal, in order, with their usage and stages");
     // A pass already converted, which then binds too much and draws again into its left half.
     post(cb, out[6], 0, tap, ^(id<MTLRenderCommandEncoder> e) {
         use(e);
+        start(e);
         [e setFragmentBuffer:ab offset:0 atIndex:2];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         for (id<MTLResource> r in many) [e useResource:r usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
         [e setScissorRect:(MTLScissorRect){0, 0, 32, 64}];
-        [e setFragmentBuffer:ab offset:512 atIndex:2];
+        [e setRenderPipelineState:sum];
+        [e setFragmentBuffer:b4 offset:0 atIndex:2];
     });
+    // No bytes at all for the kernel's arguments: a real pass. Never committed, as the shader has no arguments either.
+    n_seen = seen_compute = 0;
+    post([q commandBuffer], out[0], 0, tap, ^(id<MTLRenderCommandEncoder> e) {
+        use(e);
+        [e setFragmentBytes:a length:0 atIndex:2];
+    });
+    check(n_seen == 4 && !seen_compute, "zero-length arguments: a real pass");
     // An ended pass that the caller (or its autorelease pool) still holds.
     __weak id bound;
     id<MTLRenderCommandEncoder> held;
@@ -281,17 +302,35 @@ static void bookkeeping(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary>
             [e setVertexBuffer:bound offset:0 atIndex:5];
         });
     }
-    if (small) check(held && !bound, "an ended pass holds nothing it was given");
+    if (small) {
+        check(held && !bound, "an ended pass holds nothing it was given");
+        n_seen = 0;
+        @autoreleasepool {
+            id b = [dev newBufferWithLength:16 options:0];  // stands in for the states too: the proxy would only keep them
+            bound = b;
+            [held endEncoding];  // first: it lets go of everything
+            [held setViewport:(MTLViewport){0, 0, 64, 64, 0, 1}];
+            [held setRenderPipelineState:b];
+            [held setDepthStencilState:b];
+            [held setVertexBuffer:b offset:0 atIndex:0];
+            [held setFragmentBuffer:b offset:0 atIndex:2];
+            [held setFragmentBytes:a length:sizeof *a atIndex:3];
+            [held useResource:b usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+            [held setBlendColorRed:0 green:0 blue:0 alpha:0];  // one the proxy forwards
+            [held drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        check(!bound && !n_seen, "nor anything it is given after its end");
+    }
     [cb commit];
     [cb waitUntilCompleted];
     check(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "bookkeeping passes completed without error");
     check(all_pixels(out[0], 30), "bytes, buffer, bytes at one index: the last bytes");
     check(all_pixels(out[1], 20), "bytes, buffer, buffer at one index: the last buffer and offset");
     check(all_pixels(out[2], 4), "same in a real pass, stages apart");
-    check(all_pixels(out[3], 4), "more buffers than fit");
-    check(all_pixels(out[4], 7), "more bytes than fit");
-    check(all_pixels(out[5], 10), "more resources than fit");
-    check(region_is(out[6], 0, MTLRegionMake2D(0, 0, 32, 64), 30) && region_is(out[6], 0, MTLRegionMake2D(32, 0, 32, 64), 10),
+    check(all_pixels(out[3], 15), "more buffers than fit");
+    check(all_pixels(out[4], 18), "more bytes than fit");
+    check(all_pixels(out[5], 15), "more resources than fit");
+    check(region_is(out[6], 0, MTLRegionMake2D(0, 0, 32, 64), 15) && region_is(out[6], 0, MTLRegionMake2D(32, 0, 32, 64), 10),
           "more than fits after a converted draw: that draw is kept");
 
     // A mip level is written through a view the library makes and forgets after 2 s. A command buffer without retained
@@ -306,8 +345,9 @@ static void bookkeeping(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary>
     bind_t first = ^(id<MTLRenderCommandEncoder> e) { use(e); [e setFragmentBuffer:ab offset:0 atIndex:2]; };
     __weak id view;
     last_view = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE id<MTLCommandBuffer> u;  // held past the last check: the view must not need its release
     @autoreleasepool {
-        id<MTLCommandBuffer> u = [q commandBufferWithUnretainedReferences];
+        u = [q commandBufferWithUnretainedReferences];
         [u encodeWaitForEvent:go value:1];
         post(u, mip[0], 1, tap, first);
         view = last_view;
@@ -328,7 +368,7 @@ static void bookkeeping(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary>
     check(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) && !failed, "unretained references: completed without error");
     check(region_is(mip[0], 1, MTLRegionMake2D(0, 0, 32, 32), 10), "unretained references: the mip level is right");
     for (int i = 0; small && view && i < 100; i++) usleep(10000);
-    if (small) check(!view, "and the view is gone once the GPU is done");
+    if (small) check(!view, "and the view is gone once the GPU is done, the command buffer still held");
 }
 
 static int passes(id<MTLDevice> dev, const char *expect) {

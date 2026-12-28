@@ -307,7 +307,8 @@ static bool p2c_set_bytes(BoostPassProxy *p, bool vertex, const void *src, NSUIn
     [self materialize];
     [inv invokeWithTarget:real];
 }
-#define FWD_OR(stmt, call) if (real) { call; return; } stmt;
+// Once the pass has ended (no desc) both do nothing: the game's pool may still hold the proxy, which must hold nothing.
+#define FWD_OR(stmt, call) if (real) { call; return; } if (desc) { stmt; }
 - (void)setViewport:(MTLViewport)v { FWD_OR((vp = v, has_vp = true), [real setViewport:v]) }
 - (void)setScissorRect:(MTLScissorRect)r { FWD_OR((sc = r, has_sc = true), [real setScissorRect:r]) }
 - (void)setRenderPipelineState:(id)p { FWD_OR(pso = p, [real setRenderPipelineState:p]) }
@@ -319,7 +320,7 @@ static bool p2c_set_bytes(BoostPassProxy *p, bool vertex, const void *src, NSUIn
 - (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c { FWD_OR((bias[0] = b, bias[1] = s, bias[2] = c, has_bias = true), [real setDepthBias:b slopeScale:s clamp:c]) }
 - (void)setDepthClipMode:(MTLDepthClipMode)m { FWD_OR((clip = m, has_clip = true), [real setDepthClipMode:m]) }
 // Recorded while it fits (rec is true then), else the real pass gets it.
-#define REC_OR(rec, call) if (!real && (rec)) return; [self materialize]; call;
+#define REC_OR(rec, call) if (!real && (!desc || (rec))) return; [self materialize]; call;
 - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { REC_OR(p2c_set_buffer(self, true, b, o, i), [real setVertexBuffer:b offset:o atIndex:i]) }
 - (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REC_OR(p2c_set_bytes(self, true, p, n, i), [real setVertexBytes:p length:n atIndex:i]) }
 - (void)setFragmentBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { REC_OR(p2c_set_buffer(self, false, b, o, i), [real setFragmentBuffer:b offset:o atIndex:i]) }
@@ -338,9 +339,9 @@ static bool p2c_set_bytes(BoostPassProxy *p, bool vertex, const void *src, NSUIn
 - (bool)dispatch:(MTLPrimitiveType)t start:(NSUInteger)s count:(NSUInteger)n instances:(NSUInteger)inst {
     if (real || !desc) return false;
     const int kd = p2c_kernel_of(pso);
-    // Buffer 2 (the kernel's arguments) bound, and not to nil: a null argument buffer would fault the GPU.
+    // Buffer 2 (the kernel's arguments) bound, and not to nil or no bytes: a null argument buffer would fault the GPU.
     const P2CBind *fb = p2c_find(self, false, 2);
-    if (kd < 0 || !fb || (!fb->is_bytes && !fb->buf) || !has_vp) return false;
+    if (kd < 0 || !fb || (fb->is_bytes ? !fb->len : !fb->buf) || !has_vp) return false;
     if (inst != 1 || s != 0 || !((t == MTLPrimitiveTypeTriangleStrip && n == 4) || (t == MTLPrimitiveTypeTriangle && n == 3))) return false;
     MTLRenderPassColorAttachmentDescriptor *c = desc.colorAttachments[0];
     const NSUInteger lw = MAX(c.texture.width >> c.level, 1u), lh = MAX(c.texture.height >> c.level, 1u);
