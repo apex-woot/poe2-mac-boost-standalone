@@ -65,7 +65,7 @@ typedef struct { MergeTarget at[10]; } MergeSig;  // a pass's attachments: 8 col
 @end
 @implementation BoostSplit
 - (void)dealloc {
-    diag_add(&diag_cbs, -1);
+    diag_add(&diag_states, -1);
     if (!committed) diag_add(&diag_cbs_open, -1);
 }
 @end
@@ -94,21 +94,67 @@ static IMP o_end;     // render encoder endEncoding (merging only)
 static IMP o_newtex;  // device newTextureWithDescriptor: (small passes only)
 
 // --- queue: the game's new command buffers ---------------------------------------------------------------------------
-static id adopt(id q, id cb) {
-    if (!cb) return cb;
+// A Metal method's object waits for the caller's autorelease pool. The game makes a command buffer for uploads every frame,
+// and a blit encoder in it, before its renderer makes the frame's pool: those never went away. So boost makes them in a
+// pool of its own and holds the last few here. A new one takes the place of one whose command buffer the GPU has finished,
+// else of one that is committed (Metal keeps that until the GPU has finished it), the oldest first. When none of them is
+// committed, another thread may still encode with any of them: the new one is left to its own caller's pool instead, as
+// without boost. The game retains its command buffers as soon as it has them, and uses a blit encoder only until it ends
+// it, before the commit. Only for calls from the game's code: Metal itself makes
+// command buffers on the queue, for parallel passes, that are never committed.
+// A queue takes 64 command buffers that aren't finished (the game makes its queue with that default) and then makes
+// -commandBuffer wait. Ones the game dropped without committing, kept here, count too: HELD must stay well below that.
+enum { HELD = 16 };
+typedef struct { id made; id<MTLCommandBuffer> cb; unsigned long n; } held_t;
+static held_t held[HELD];
+static os_unfair_lock held_lk = OS_UNFAIR_LOCK_INIT;
+static void *leave_to_pool(id made) { return made ? (void *)CFAutorelease(CFBridgingRetain(made)) : NULL; }
+static void *hold(id made, id<MTLCommandBuffer> cb, void *caller) {  // returns made, for a hook to return as it is: ARC would add a pool's reference
+    if (!made || !compute_from_game(caller)) return leave_to_pool(made);
+    static unsigned long n;
+    held_t now = {made, cb, 0}, old = now;  // old goes after the lock
+    int best = -1;                    // 0 not committed, 1 committed, 2 finished, 3 a free place
+    held_t *h = held;
+    os_unfair_lock_lock(&held_lk);
+    now.n = ++n;
+    for (int i = 0; i < HELD; i++) {
+        const MTLCommandBufferStatus s = held[i].cb.status;
+        const int k = !held[i].made ? 3 : s >= MTLCommandBufferStatusCompleted ? 2 : s >= MTLCommandBufferStatusCommitted;
+        if (k > best || (k == best && held[i].n < h->n)) best = k, h = &held[i];
+    }
+    if (best) old = *h, *h = now;
+    os_unfair_lock_unlock(&held_lk);
+    (void)old;
+    return best ? (__bridge void *)made : leave_to_pool(made);
+}
+static void *adopt(id q, id cb, void *caller) {
+    if (!cb) return NULL;
     id<MTLCommandQueue> eq = engine;
     if (!eq && [[(id<MTLCommandQueue>)q label] isEqualToString:@"Engine Command Queue"]) engine = eq = q;
-    if (q != eq) return cb;
+    if (q != eq) return leave_to_pool(cb);
     BoostSplit *st = [BoostSplit new];
-    diag_add(&diag_cbs, 1);
+    diag_add(&diag_states, 1);
     diag_add(&diag_cbs_open, 1);
     st->unretained = ![(id<MTLCommandBuffer>)cb retainedReferences];
     objc_setAssociatedObject(cb, K_SPLIT, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return cb;
+    diag_made(cb, MADE_CB, caller);
+    return hold(cb, cb, caller);
 }
-static id h_cb(id q, SEL s) { return adopt(q, ((id (*)(id, SEL))ORIG(o_cb))(q, s)); }
-static id h_cb_unret(id q, SEL s) { return adopt(q, ((id (*)(id, SEL))ORIG(o_cb_unret))(q, s)); }
-static id h_cb_desc(id q, SEL s, id d) { return adopt(q, ((id (*)(id, SEL, id))ORIG(o_cb_desc))(q, s, d)); }
+static void *h_cb(id q, SEL s) {
+    id cb;
+    @autoreleasepool { cb = ((id (*)(id, SEL))ORIG(o_cb))(q, s); }
+    return adopt(q, cb, __builtin_return_address(0));
+}
+static void *h_cb_unret(id q, SEL s) {
+    id cb;
+    @autoreleasepool { cb = ((id (*)(id, SEL))ORIG(o_cb_unret))(q, s); }
+    return adopt(q, cb, __builtin_return_address(0));
+}
+static void *h_cb_desc(id q, SEL s, id d) {
+    id cb;
+    @autoreleasepool { cb = ((id (*)(id, SEL, id))ORIG(o_cb_desc))(q, s, d); }
+    return adopt(q, cb, __builtin_return_address(0));
+}
 
 // --- parts, and what is still open -----------------------------------------------------------------------------------
 static void end_real(id e) {  // a render encoder's own endEncoding, past the merge hook
@@ -627,8 +673,26 @@ static id h_comp_d(id cb, SEL s, id d) {
     compute_caller = NULL;
     return e;
 }
-static id h_blit(id cb, SEL s) { IMP o = ORIG(o_blit); flush(state(cb)); return ((id (*)(id, SEL))o)(target(cb), s); }
-static id h_blit_d(id cb, SEL s, id d) { IMP o = ORIG(o_blit_d); flush(state(cb)); return ((id (*)(id, SEL, id))o)(target(cb), s, d); }
+static void *blit_made(BoostSplit *st, id e, id cb, void *caller) {
+    if (!st) return leave_to_pool(e);
+    diag_made(e, MADE_BLIT, caller);
+    if (e) diag_used(e);
+    return hold(e, cb, caller);
+}
+static void *h_blit(id cb, SEL s) {
+    BoostSplit *st = state(cb);
+    flush(st);
+    id t = target(cb), e;
+    @autoreleasepool { e = ((id (*)(id, SEL))ORIG(o_blit))(t, s); }
+    return blit_made(st, e, t, __builtin_return_address(0));
+}
+static void *h_blit_d(id cb, SEL s, id d) {
+    BoostSplit *st = state(cb);
+    flush(st);
+    id t = target(cb), e;
+    @autoreleasepool { e = ((id (*)(id, SEL, id))ORIG(o_blit_d))(t, s, d); }
+    return blit_made(st, e, t, __builtin_return_address(0));
+}
 static id h_par(id cb, SEL s, id d) {  // one render pass, however many encoders fill it
     IMP o = ORIG(o_par);
     BoostSplit *st = state(cb);
@@ -712,6 +776,7 @@ static void h_commit(id cb, SEL s) {
     diag_add(&diag_cbs_open, -1);
     unsigned long most = atomic_load(&diag_most_passes);
     while (st->all_passes > most && !atomic_compare_exchange_weak(&diag_most_passes, &most, st->all_passes)) {}
+    diag_used(cb);
     st->committed = true;  // handlers other hooks add while committing go straight through
     ((void (*)(id, SEL))commit)(cb, @selector(commit));
     for (id<MTLCommandBuffer> p in st->parts) ((void (*)(id, SEL))commit)(p, @selector(commit));

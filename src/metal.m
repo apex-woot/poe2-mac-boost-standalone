@@ -18,6 +18,7 @@ void boost_metal_start(boost_settings_t s) {
     id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];  // throwaway: only its class is wanted
     if (!cb) { boost_log("boost: no command buffer"); return; }
     Class cls = [(id)cb class];
+    compute_find_game();
     diag_install(cls, dev);  // first: every other command-buffer hook wraps its counting
     if (s.concurrent_compute) compute_install(cls);
     passes_install(dev, cls, s.small_passes, s.merge_passes);  // last: its command-buffer hooks wrap compute's

@@ -102,6 +102,9 @@ passes-test: build/libpoe2boost.dylib build/test/host_kernels build/test/early/l
 	    echo "  ok   small_passes off: only pass merging logged on"; \
 	    echo "  boost off:"; run '{"enabled":false}' none; \
 	    ! grep -q "boost: pipeline hooks on" $$log; echo "  ok   boost off: no device hooks"
+	@echo "  uploads on a thread without an autorelease pool:"; build/test/host_kernels pool; \
+	    h=$(CURDIR)/build/test/phome; rm -rf $$h; mkdir -p "$$h/Library/Logs" "$$h/Library/Application Support/poe2-mac-boost"; \
+	    HOME=$$h CFFIXED_USER_HOME=$$h MallocScribble=1 DYLD_INSERT_LIBRARIES=$(CURDIR)/build/libpoe2boost.dylib build/test/host_kernels pool fixed
 	@h=$(CURDIR)/build/test/hhome; rm -rf $$h; mkdir -p "$$h/Library/Logs" "$$h/Library/Application Support/poe2-mac-boost"; echo "  the log's figures:"; \
 	    HOME=$$h CFFIXED_USER_HOME=$$h DYLD_INSERT_LIBRARIES=$(CURDIR)/build/test/early/libpoe2boost.dylib build/test/host_kernels health
 

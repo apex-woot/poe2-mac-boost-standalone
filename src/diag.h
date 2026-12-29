@@ -18,9 +18,9 @@ extern _Atomic unsigned long diag_most_passes;          // most real render pass
 extern _Atomic unsigned long diag_cut_debug, diag_cut_residency;  // a debug group's push or pop; useResidencySet(s)
 static inline void diag_count(_Atomic unsigned long *c) { atomic_fetch_add_explicit(c, 1, memory_order_relaxed); }
 
-// What passes.m keeps, for the memory line: the game's command buffers with its state on them, those of them never
-// committed, and small passes' encoders.
-extern _Atomic long diag_cbs, diag_cbs_open, diag_proxies;
+// What passes.m keeps, for the memory line: its states on the game's command buffers, those of them never committed, and
+// small passes' encoders.
+extern _Atomic long diag_states, diag_cbs_open, diag_proxies;
 static inline void diag_add(_Atomic long *c, long n) { atomic_fetch_add_explicit(c, n, memory_order_relaxed); }
 
 // Call when a real render pass opens: during a sample its colour size is counted, else nothing.
@@ -29,6 +29,13 @@ void diag_pass_size(MTLRenderPassDescriptor *d);
 static inline void diag_pass(MTLRenderPassDescriptor *d) {
     if (atomic_load_explicit(&diag_sampling, memory_order_relaxed)) diag_pass_size(d);
 }
+
+// The game's Metal objects that should go away soon after use. Call diag_made when the game gets one, with the address it
+// called from, and diag_used when it is done with (a command buffer: committed). Those that stay are logged by where they
+// were made. About 1 us each.
+typedef enum { MADE_CB, MADE_BLIT, MADE_DRAWABLE, MADE_KINDS } diag_kind_t;
+void diag_made(id made, diag_kind_t kind, void *caller);
+void diag_used(id made);
 
 // Call on the main queue after launch, enabled or not: logs the Mac, GPU, displays, game version and settings, and
 // boost's switches, and starts watching for changes. With on (boost enabled), also logs a health line every 5 minutes

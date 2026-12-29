@@ -13,14 +13,19 @@
 //                         pipeline method is the library's, and a small colour target made right after load has write usage.
 //                         With a third argument "split" (pass merging on) it expects a new part after 64 render passes.
 //                         Last, that nothing the library made waits for the caller's autorelease pool or command buffer.
+//   host_kernels pool     uploads on a thread without an autorelease pool, as the game's: each command buffer and blit encoder
+//                         stays. With a second argument, with the library: at most 16 do, and none goes too early.
 //   host_kernels health   with a library whose first sample starts after 1 s: presents frames with a known set of passes,
 //                         one of them slow, keeps a known set of objects, and checks the figures in the log.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <mach/mach.h>
+#include <pthread.h>
 #include <unistd.h>
 #import <QuartzCore/QuartzCore.h>
 #include "p2c_kernels.h"
@@ -657,6 +662,182 @@ static void load_pass(id<MTLCommandBuffer> cb, id<MTLTexture> t, NSUInteger leve
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
 }
+// The game's upload thread: no autorelease pool, and Metal called as the game's C++ does, through objc_msgSend, which leaves
+// each returned object to a pool. It retains a command buffer at once and uses a blit encoder until it ends it.
+static _Atomic long live[3];  // command buffers, blit encoders, command buffers not retained
+@interface Gone : NSObject { @public int kind; } @end
+@implementation Gone
+- (void)dealloc { live[kind]--; }
+@end
+static void count_gone(void *o, int kind) {
+    static const void *key = &key;
+    Gone *g = [Gone new];
+    g->kind = kind;
+    live[kind]++;
+    objc_setAssociatedObject((__bridge id)o, key, g, OBJC_ASSOCIATION_RETAIN);
+}
+#define SEND(type, ...) ((type (*)(void *, SEL, ##__VA_ARGS__))objc_msgSend)
+enum { UPLOADS = 2000, IN_FLIGHT = 3, DROPPED = 200 };
+typedef struct { void *queue, *src, *dst; long after[2]; double mb; } upload_t;
+static _Atomic int finished, handled, wrong;  // buffers let go of, completion handlers run, buffers that weren't as they should be
+static double footprint_mb(void) {
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS ? vi.phys_footprint / 1048576.0 : 0;
+}
+static void *upload_buffer(void *queue, int how) {
+    void *cb = NULL;
+    if (how == 2) {
+        void *d = SEND(void *)(SEND(void *)((__bridge void *)[MTLCommandBufferDescriptor class], @selector(alloc)), @selector(init));
+        SEND(void, bool)(d, @selector(setRetainedReferences:), true);
+        cb = SEND(void *, void *)(queue, @selector(commandBufferWithDescriptor:), d);
+        CFRelease(d);
+    } else cb = SEND(void *)(queue, how ? @selector(commandBufferWithUnretainedReferences) : @selector(commandBuffer));
+    CFRetain(cb);
+    count_gone(cb, 0);
+    return cb;
+}
+static void commit(void *cb) {
+    SEND(void, void (^)(void *))(cb, @selector(addCompletedHandler:), ^(void *done) {
+        handled++;
+        if (done != cb) wrong++;
+    });
+    SEND(void)(cb, @selector(commit));
+}
+static void let_go(void *cb) {  // on any thread: the game asks a finished one its status and times, then releases it
+    SEND(void)(cb, @selector(waitUntilCompleted));
+    if (SEND(NSUInteger)(cb, @selector(status)) != MTLCommandBufferStatusCompleted || !(SEND(double)(cb, @selector(GPUEndTime)) > 0)) wrong++;
+    CFRelease(cb);
+    finished++;
+}
+static void *upload_thread(void *arg) {
+    upload_t *u = arg;
+    void *flying[IN_FLIGHT] = {0};
+    dispatch_queue_t releaser = dispatch_queue_create("release", NULL);
+    for (int i = 0; i < UPLOADS + IN_FLIGHT; i++) {
+        void **slot = &flying[i % IN_FLIGHT];
+        if (*slot) {
+            SEND(void)(*slot, @selector(waitUntilCompleted));
+            dispatch_async_f(releaser, *slot, let_go);
+            *slot = NULL;
+        }
+        if (i == UPLOADS / 5) u->mb = footprint_mb();
+        if (i >= UPLOADS) continue;
+        void *cb = *slot = upload_buffer(u->queue, i % 3);
+        void *e = SEND(void *)(cb, @selector(blitCommandEncoder));
+        count_gone(e, 1);
+        SEND(void, void *, NSUInteger, void *, NSUInteger, NSUInteger)
+            (e, @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:), u->src, 0, u->dst, 0, 4096);
+        SEND(void)(e, @selector(endEncoding));
+        commit(cb);
+    }
+    dispatch_sync(releaser, ^{});
+    usleep(200000);  // Metal lets go of the last ones after their handlers
+    u->mb = footprint_mb() - u->mb;
+    u->after[0] = live[0], u->after[1] = live[1];
+    // Never committed until 1000 more were made: 4 the game retained, and one it only left to the pool.
+    count_gone(SEND(void *)(u->queue, @selector(commandBuffer)), 2);
+    // And one finished before them, that the game keeps.
+    void *open[4], *old = upload_buffer(u->queue, 0);
+    commit(old);
+    SEND(void)(old, @selector(waitUntilCompleted));
+    for (int i = 0; i < 4; i++) open[i] = upload_buffer(u->queue, 0);
+    for (int i = 0; i < 1000; i++) {
+        void *cb = upload_buffer(u->queue, 0);
+        commit(cb);
+        let_go(cb);
+    }
+    for (int i = 0; i < 4; i++) {
+        commit(open[i]);
+        dispatch_async_f(releaser, open[i], let_go);
+    }
+    dispatch_async_f(releaser, old, let_go);
+    dispatch_sync(releaser, ^{});
+    return NULL;
+}
+// Thread A makes a blit encoder and encodes with it while thread B, in a pool that drains, makes 40 more command buffers and
+// blit encoders and ends none.
+typedef struct { void *queue, *src, *dst, *e; } two_t;
+static void *thread_b(void *arg) {
+    two_t *w = arg;
+    void *cbs[20], *es[20];
+    @autoreleasepool {
+        for (int i = 0; i < 20; i++) {
+            cbs[i] = upload_buffer(w->queue, 0);
+            es[i] = SEND(void *)(cbs[i], @selector(blitCommandEncoder));
+            CFRetain(es[i]);
+        }
+    }
+    for (int i = 0; i < 20; i++) {
+        SEND(void)(es[i], @selector(endEncoding));
+        CFRelease(es[i]);
+        SEND(void)(cbs[i], @selector(commit));
+        CFRelease(cbs[i]);
+    }
+    return NULL;
+}
+static void *thread_a(void *arg) {
+    two_t *w = arg;
+    @autoreleasepool {
+        void *cb = upload_buffer(w->queue, 0), *e = SEND(void *)(cb, @selector(blitCommandEncoder));
+        count_gone(e, 2);
+        pthread_t b;
+        pthread_create(&b, NULL, thread_b, w);
+        pthread_join(b, NULL);
+        if (live[2] == 2) {  // else e is gone, and using it would crash; one is upload_thread's
+            SEND(void, void *, NSUInteger, void *, NSUInteger, NSUInteger)
+                (e, @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:), w->src, 0, w->dst, 0, 4096);
+            SEND(void)(e, @selector(endEncoding));
+            w->e = e;
+        }
+        SEND(void)(cb, @selector(commit));
+        SEND(void)(cb, @selector(waitUntilCompleted));
+        if (SEND(NSUInteger)(cb, @selector(status)) != MTLCommandBufferStatusCompleted) w->e = NULL;
+        CFRelease(cb);
+    }
+    return NULL;
+}
+// fixed: the library is loaded, and the counts stay flat; else this shows that they grow without it.
+static int pool(id<MTLDevice> dev, bool fixed) {
+    alarm(60);  // a queue that waits forever ends the test
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    q.label = @"Engine Command Queue";
+    id<MTLBuffer> src = [dev newBufferWithLength:4096 options:0], dst = [dev newBufferWithLength:4096 options:0];
+    upload_t u = {(__bridge void *)q, (__bridge void *)src, (__bridge void *)dst, {0}, 0};
+    pthread_t t;
+    pthread_create(&t, NULL, upload_thread, &u);
+    pthread_join(t, NULL);
+    printf("       after %d uploads: %ld command buffers and %ld blit encoders alive, %.1f MB more for the last %d\n", UPLOADS, u.after[0], u.after[1], u.mb, UPLOADS * 4 / 5);
+    if (!fixed) {
+        check(u.after[0] == UPLOADS && u.after[1] == UPLOADS, "without boost every one stays");
+        return failures ? 1 : 0;
+    }
+    check(u.after[0] + u.after[1] <= 16, "with boost at most 16 are kept");
+    printf("       %d let go of, %d handlers run, %d wrong\n", finished, handled, wrong);
+    check(finished == UPLOADS + 1005 && handled == finished && !wrong,
+          "each was the game's to use until another thread let go of it, also 4 committed 1000 others later and 1 finished before those");
+    check(live[2] == 1, "one never committed and not retained is left to the pool");
+    ((uint8_t *)src.contents)[4095] = 7;
+    two_t two = {(__bridge void *)q, (__bridge void *)src, (__bridge void *)dst, NULL};
+    pthread_create(&t, NULL, thread_a, &two);
+    pthread_join(t, NULL);
+    check(two.e && ((uint8_t *)dst.contents)[4095] == 7, "a thread's blit encoder outlives the pool of another that makes 40 more");
+    // Another queue's are the pool's, as without boost.
+    id<MTLCommandQueue> other = [dev newCommandQueue];
+    const long before = live[0];
+    @autoreleasepool {
+        void *cb = upload_buffer((__bridge void *)other, 0);
+        CFRelease(cb);
+        check(live[0] == before + 1, "another queue's waits for the pool");
+    }
+    check(live[0] == before, "and goes with it");
+    // On a thread with a pool, dropped without a commit: the pool of a later one takes them, none stays.
+    for (int i = 0; i < DROPPED; i++) @autoreleasepool { CFRelease(upload_buffer((__bridge void *)q, 0)); }
+    check(live[0] <= 16, "200 dropped without a commit don't fill the queue (64), and go with a pool");
+    return failures ? 1 : 0;
+}
+
 static _Atomic int size_asked;  // how often a texture was asked its size in memory
 static IMP o_size;
 static NSUInteger w_size(id t, SEL s) { size_asked++; return ((NSUInteger (*)(id, SEL))o_size)(t, s); }
@@ -687,7 +868,7 @@ static int health(id<MTLDevice> dev) {
     o_size = method_setImplementation(class_getInstanceMethod([(id)a class], @selector(allocatedSize)), (IMP)w_size);
 
     // Kept: 3 command buffers never committed, each with a small pass run as compute that made a view of a mip level (the
-    // arguments are no real ones), one of those passes' encoders, and 2 finished command buffers.
+    // arguments are no real ones), one of those passes' encoders, and 12 finished command buffers.
     // Passes that can't merge, in a command buffer of their own: 66 a frame, and once 4 parallel ones more.
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget;
@@ -705,7 +886,7 @@ static int health(id<MTLDevice> dev) {
             id e = never();
             if (!i) [kept addObject:e];
         }
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 12; i++) {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             [cb commit];
             [kept addObject:cb];
@@ -778,14 +959,19 @@ static int health(id<MTLDevice> dev) {
     check(fabsf(x[0] - 1) < 0.11 && fabsf(x[1] - (sets ? 5 : 3)) < 0.11 && fabsf(x[2] - 1) < 0.11, "passes per frame: 1, 5 (two of 7 merged; 3 without residency sets) and 1");
     check(fabsf(cut[0] - 1) < 0.11 && fabsf(cut[1] - sets) < 0.11, "one merge a frame prevented by a debug group and one by a residency set");
     float foot = 0, comp = -1, metal = 0, mb = 0;
-    long tex = 0, views = 0, alive = 0, open = 0, gpu = -1, small = 0;
+    long tex = 0, views = 0, alive = 0, states = 0, open = 0, gpu = -1, small = 0;
     s = strstr(l, "memory: footprint");
-    check(s && sscanf(s, "memory: footprint %f GB, compressed %f GB, Metal %f GB; boost keeps %ld textures (%f MB) for %ld views, command buffers: %ld alive, %ld not committed, %ld on the GPU, small passes: %ld alive",
-                      &foot, &comp, &metal, &tex, &mb, &views, &alive, &open, &gpu, &small) == 10, "the memory line");
+    check(s && sscanf(s, "memory: footprint %f GB, compressed %f GB, Metal %f GB; boost keeps %ld textures (%f MB) for %ld views, command buffers: %ld alive, %ld with boost's state, %ld not committed, %ld on the GPU, small passes: %ld alive",
+                      &foot, &comp, &metal, &tex, &mb, &views, &alive, &states, &open, &gpu, &small) == 11, "the memory line");
     check(foot > 0 && comp >= 0 && gpu >= 0 && gpu <= 9, "its sizes, and at most 9 command buffers on the GPU");
     check(tex == 2 && views == 2 && fabs(mb - 2 * one / 1048576.0) < 0.051, "2 textures kept for 2 views, after a fourth pushed out the first two");
     check(size_asked == 4, "each was asked its size once, not for the log");
-    check(open == 4 && alive >= 6 && alive <= 12 && small == 1, "4 command buffers never committed, 2 finished ones kept, 1 small pass");
+    check(open == 4 && alive >= 16 + 4 && alive <= 16 + 16 && states == alive && small == 1, "4 command buffers never committed, 12 finished ones kept, at most 16 held, 1 small pass");
+    s = strstr(l, "still there");
+    check(s && strstr(l, "boost: 12 command buffers still there 2 s or more after use, made on thread main (") && strstr(s, ") at host_kernels+0x") && !strstr(s + 1, "still there"),
+          "the 12 kept ones, by where they were made, and nothing else");
+    s = strstr(l, "footprint by use: graphics ");
+    check(s && strstr(s, "by tag: "), "the footprint by use");
     (void)kept;
     return failures ? 1 : 0;
 }
@@ -798,6 +984,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "kernels")) return kernels(dev);
         splits = argc > 3 && !strcmp(argv[3], "split");
         if (!strcmp(argv[1], "health")) return health(dev);
+        if (!strcmp(argv[1], "pool")) return pool(dev, argc > 2);
         if (!strcmp(argv[1], "passes")) return passes(dev, argc > 2 ? argv[2] : NULL);
         return 2;
     }

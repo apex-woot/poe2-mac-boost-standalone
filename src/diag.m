@@ -3,11 +3,15 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <math.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <time.h>
@@ -18,7 +22,7 @@
 
 _Atomic unsigned long diag_small_passes, diag_merged_passes, diag_concurrent_encoders, diag_cut_debug, diag_cut_residency,
     diag_splits, diag_most_passes;
-_Atomic long diag_cbs, diag_cbs_open, diag_proxies;
+_Atomic long diag_states, diag_cbs_open, diag_proxies;
 _Atomic bool diag_sampling;
 
 #ifdef BOOST_DEV
@@ -326,6 +330,144 @@ static void count_making(id<MTLDevice> dev) {
     boost_swap([(id)[dev newHeapWithDescriptor:hd] class], @selector(newTextureWithDescriptor:), (IMP)h_heap_texture, &o_heap_texture);
 }
 
+// ---- The game's Metal objects that stay -----------------------------------------------------------------------------
+
+// Counted by kind, thread and the calls that made them. Those used before a sample began and still there at its end stay.
+enum { PLACES = 64, CALLS = 4, PLACES_SHOWN = 8, STAY_LOGGED = 10 };  // the layer keeps up to 3 drawables: under 10 isn't logged
+typedef struct {
+    void *calls[CALLS];
+    uint64_t tid;
+    char thread[32];
+    diag_kind_t kind;
+    long alive, used, recent;  // recent: of used, those since the last sample began
+    void *one, *object;        // a used one's BoostMade, and the object
+    unsigned sample;           // when it was used
+    long refs;                 // to that object (log_stay)
+} place_t;
+static os_unfair_lock made_lk = OS_UNFAIR_LOCK_INIT;
+static place_t places[PLACES];  // the first MADE_KINDS: all that don't fit in the others
+static int n_places = MADE_KINDS;
+static unsigned samples;
+
+@interface BoostMade : NSObject {  // on the object, so it goes when the object does
+@public
+    place_t *place;
+    void *object;  // still in memory while this is
+    bool used;
+    unsigned sample;  // when it was used
+}
+@end
+@implementation BoostMade
+- (void)dealloc {
+    os_unfair_lock_lock(&made_lk);
+    place->alive--;
+    if (used) {
+        place->used--;
+        if (sample == samples) place->recent--;
+    }
+    if (place->one == (__bridge void *)self) place->one = NULL;
+    os_unfair_lock_unlock(&made_lk);
+}
+@end
+static const void *K_MADE = &K_MADE;
+
+static place_t *place_for(diag_kind_t kind, void *const calls[CALLS], uint64_t tid) {  // with made_lk
+    for (int i = MADE_KINDS; i < n_places; i++)
+        if (places[i].kind == kind && places[i].tid == tid && !memcmp(places[i].calls, calls, sizeof places[i].calls)) return &places[i];
+    if (n_places == PLACES) {
+        places[kind].kind = kind;
+        return &places[kind];
+    }
+    place_t *p = &places[n_places++];
+    p->kind = kind, p->tid = tid;
+    memcpy(p->calls, calls, sizeof p->calls);
+    if (pthread_main_np()) strlcpy(p->thread, "main", sizeof p->thread);
+    else pthread_getname_np(pthread_self(), p->thread, sizeof p->thread);
+    return p;
+}
+void diag_made(id made, diag_kind_t kind, void *caller) {
+    if (!made) return;
+    void *stack[CALLS + 4], *calls[CALLS] = {caller};  // boost's own calls come first
+    const int n = backtrace(stack, CALLS + 4);
+    for (int i = 0; i < n; i++)
+        if (stack[i] == caller) {
+            for (int k = 0; k < CALLS && i + k < n; k++) calls[k] = stack[i + k];
+            break;
+        }
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    BoostMade *m = [BoostMade new];
+    m->object = (__bridge void *)made;
+    os_unfair_lock_lock(&made_lk);
+    m->place = place_for(kind, calls, tid);
+    m->place->alive++;
+    os_unfair_lock_unlock(&made_lk);
+    objc_setAssociatedObject(made, K_MADE, m, OBJC_ASSOCIATION_RETAIN);
+}
+void diag_used(id made) {
+    __attribute__((objc_precise_lifetime)) BoostMade *m = objc_getAssociatedObject(made, K_MADE);  // let go of after the lock
+    if (!m) return;
+    os_unfair_lock_lock(&made_lk);
+    if (!m->used) {
+        m->used = true, m->sample = samples;
+        m->place->used++, m->place->recent++;
+        if (!m->place->one) m->place->one = (__bridge void *)m, m->place->object = m->object, m->place->sample = samples;
+    }
+    os_unfair_lock_unlock(&made_lk);
+}
+static long alive(diag_kind_t kind) {
+    long n = 0;
+    os_unfair_lock_lock(&made_lk);
+    for (int i = 0; i < n_places; i++)
+        if (places[i].kind == kind) n += places[i].alive;
+    os_unfair_lock_unlock(&made_lk);
+    return n;
+}
+static void stay_begin(void) {  // a sample begins
+    os_unfair_lock_lock(&made_lk);
+    samples++;
+    for (int i = 0; i < n_places; i++) places[i].recent = 0;
+    os_unfair_lock_unlock(&made_lk);
+}
+static int most_first(const void *a, const void *b) {
+    const place_t *x = a, *y = b;
+    const long n = x->used - x->recent, k = y->used - y->recent;
+    return n < k ? 1 : n > k ? -1 : 0;
+}
+static void log_stay(void) {
+    static const char *const names[MADE_KINDS] = {"command buffers", "blit encoders", "drawables"};
+    place_t now[PLACES];
+    os_unfair_lock_lock(&made_lk);
+    const int n = n_places;
+    memcpy(now, places, sizeof now);
+    for (int i = 0; i < n; i++)  // under the lock: the object can't go away before its BoostMade has
+        now[i].refs = now[i].one && now[i].sample != samples ? CFGetRetainCount(now[i].object) : 0;
+    os_unfair_lock_unlock(&made_lk);
+    qsort(now, n, sizeof *now, most_first);
+    for (int i = 0; i < n && i < PLACES_SHOWN; i++) {
+        const place_t *p = &now[i];
+        if (p->used - p->recent < STAY_LOGGED) return;
+        char from[400] = "";
+        for (int k = 0; k < CALLS && p->calls[k]; k++) {
+            Dl_info di;
+            const size_t at = strlen(from);
+            if (dladdr(p->calls[k], &di) && di.dli_fname) {
+                const char *s = strrchr(di.dli_fname, '/');
+                snprintf(from + at, sizeof from - at, "%s%s+0x%lx", k ? " < " : "", s ? s + 1 : di.dli_fname, (char *)p->calls[k] - (char *)di.dli_fbase);
+            } else snprintf(from + at, sizeof from - at, "%s%p", k ? " < " : "", p->calls[k]);
+        }
+        boost_log("boost: %ld %s still there %.0f s or more after use, made on thread %s (%llu) at %s; references to one: %ld", p->used - p->recent,
+                  names[p->kind], SAMPLE_SECS, p->thread[0] ? p->thread : "without a name", p->tid, from[0] ? from : "other places", p->refs);
+    }
+}
+static IMP o_next_drawable;
+static id h_next_drawable(id l, SEL s) {
+    id d = ((id (*)(id, SEL))ORIG(o_next_drawable))(l, s);
+    diag_made(d, MADE_DRAWABLE, __builtin_return_address(0));
+    if (d) diag_used(d);
+    return d;
+}
+
 static id<MTLDevice> gpu;
 void diag_install(Class c, id<MTLDevice> dev) {
     gpu = dev;
@@ -343,6 +485,7 @@ void diag_install(Class c, id<MTLDevice> dev) {
         dc = [(id)[l nextDrawable] class];
     }
     [CATransaction flush];
+    boost_swap([CAMetalLayer class], @selector(nextDrawable), (IMP)h_next_drawable, &o_next_drawable);
     const bool p = dc && boost_swap(dc, @selector(present), (IMP)h_present, &o_present) != NULL;
     if (p) {
         boost_swap(dc, @selector(presentAtTime:), (IMP)h_present_t, &o_present_t);
@@ -473,6 +616,64 @@ static void log_slow(const snap_t *a, const snap_t *b) {
               SLOW(MADE_PIPELINES), SLOW(MADE_TEXTURES), SLOW(READ_PAGES), SLOW(DECOMPRESSED), y->none - x->none);
 #undef SLOW
 }
+// Memory by what it is for, as `vmmap` shows it: dirty and compressed pages, by the tag of their region.
+enum { TAGS = 256, TAGS_SHOWN = 6 };
+static const char *tag_name(int tag) {
+    switch (tag) {
+        case 0: return "no tag";
+        case VM_MEMORY_MALLOC: return "malloc";
+        case VM_MEMORY_STACK: return "stacks";
+        case VM_MEMORY_DYLIB: return "libraries";
+        case VM_MEMORY_IOKIT: return "IOKit";
+        case VM_MEMORY_IOSURFACE: return "IOSurface";
+        case VM_MEMORY_IOACCELERATOR: return "IOAccelerator";
+        case VM_MEMORY_COREGRAPHICS: return "CoreGraphics";
+        case VM_MEMORY_LAYERKIT: return "CoreAnimation";
+        case VM_MEMORY_AUDIO: return "audio";
+        default: return NULL;
+    }
+}
+static unsigned long tag_bytes(unsigned long long bytes[TAGS]) {  // returns the number of regions
+    unsigned long regions = 0;
+    mach_vm_address_t at = 0;
+    natural_t depth = 0;
+    for (;;) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t r;
+        mach_msg_type_number_t n = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &at, &size, &depth, (vm_region_recurse_info_t)&r, &n) != KERN_SUCCESS) return regions;
+        if (r.is_submap) { depth++; continue; }
+        const unsigned tag = r.user_tag;
+        const bool heap = tag && tag <= VM_MEMORY_MALLOC_PROB_GUARD && tag != VM_MEMORY_ANALYSIS_TOOL;  // malloc has a tag per size class
+        if (tag < TAGS) bytes[heap ? VM_MEMORY_MALLOC : tag] += (unsigned long long)(r.pages_dirtied + r.pages_swapped_out) * vm_page_size;
+        regions++;
+        at += size;
+    }
+}
+// Not on the game's threads: it takes tens of ms. No malloc_zone_statistics here: it makes every thread's malloc wait, 2.6 ms
+// measured with 5 GB in use.
+static void log_footprint(void) {
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    unsigned long long bytes[TAGS] = {0};
+    const unsigned long regions = tag_bytes(bytes);
+    const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    task_vm_info_data_t vi = {0};
+    task_figures(&vi, NULL);
+    char tags[300] = "";
+    for (int i = 0; i < TAGS_SHOWN; i++) {
+        int top = 0;
+        for (int k = 1; k < TAGS; k++)
+            if (bytes[k] > bytes[top]) top = k;
+        if (bytes[top] < 5 << 20) break;  // it would say 0.00
+        char other[16];
+        snprintf(other, sizeof other, "tag %d", top);
+        const size_t at = strlen(tags);
+        snprintf(tags + at, sizeof tags - at, "%s%s %.2f GB", i ? ", " : "", tag_name(top) ?: other, bytes[top] / 1073741824.0);
+        bytes[top] = 0;
+    }
+    boost_log("boost: footprint by use: graphics %.2f GB; dirty and compressed by tag: %s (%lu regions in %.1f ms)",
+              (vi.ledger_tag_graphics_footprint + vi.ledger_tag_graphics_footprint_compressed) / 1073741824.0, tags, regions, (t1 - t0) / 1e6);
+}
 static void log_memory(void) {
     task_vm_info_data_t vi = {0};
     task_figures(&vi, NULL);
@@ -483,9 +684,9 @@ static void log_memory(void) {
     cbs = n_cbs;
     os_unfair_lock_unlock(&lk);
     boost_log("boost: memory: footprint %.2f GB, compressed %.2f GB, Metal %.2f GB; boost keeps %lu textures (%.1f MB) for %lu views, "
-              "command buffers: %ld alive, %ld not committed, %ld on the GPU, small passes: %ld alive",
+              "command buffers: %ld alive, %ld with boost's state, %ld not committed, %ld on the GPU, small passes: %ld alive",
               vi.phys_footprint / 1073741824.0, vi.compressed / 1073741824.0, gpu.currentAllocatedSize / 1073741824.0, textures,
-              bytes / 1048576.0, views, atomic_load(&diag_cbs), atomic_load(&diag_cbs_open), (long)(atomic_load(&n_sent) - cbs), atomic_load(&diag_proxies));
+              bytes / 1048576.0, views, alive(MADE_CB), atomic_load(&diag_states), atomic_load(&diag_cbs_open), (long)(atomic_load(&n_sent) - cbs), atomic_load(&diag_proxies));
 }
 // what: "health" (since the last health line) or "session". a..b: the whole period (fps, the parts); g: frames and seconds the GPU was sampled.
 static void log_health(const char *what, snap_t a, snap_t b, double g_secs, unsigned long g_frames, double g_busy, unsigned long g_cbs) {
@@ -526,6 +727,7 @@ static void session_summary(void) {
 // Main queue: samples the GPU for SAMPLE_SECS, then logs the health line for the period since the last one.
 static void sample_and_log(void) {
     const snap_t s0 = snap();
+    stay_begin();
     atomic_store(&diag_sampling, true);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SAMPLE_SECS * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         atomic_store(&diag_sampling, false);
@@ -537,6 +739,10 @@ static void sample_and_log(void) {
         log_sizes(gf, s1.cut_debug - s0.cut_debug, s1.cut_residency - s0.cut_residency);
         log_memory();
         log_window();
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            log_footprint();
+            log_stay();
+        });
         prev_snap = s1;
     });
 }

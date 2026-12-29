@@ -48,7 +48,7 @@ int main(void) {
         snprintf(path, sizeof path, "%s/Contents/MacOS/Path of Exile 2", client) >= (int)sizeof path || !realpath(path, game))
         return fail("The standalone Path of Exile 2 client was not found. Start the game once without boost so it can download, then try again.");
     if (running(game))  // open would only bring it to the front, without boost
-        return fail("Path of Exile 2 is already running. Quit the game, then open this app again.");
+        return fail("Path of Exile 2 is already running. Quit the game, then start it with Boost again.");
     snprintf(env, sizeof env, "DYLD_INSERT_LIBRARIES=%s", lib);
     execl(OPEN, "open", "-a", client, "--env", env, (char *)NULL);
     return fail("Path of Exile 2 could not be started.");

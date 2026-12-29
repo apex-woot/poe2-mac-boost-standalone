@@ -52,6 +52,25 @@ static void sized_pass(NSUInteger w, NSUInteger h, NSUInteger level) {
     d.colorAttachments[0].level = level;
     diag_pass(d);
 }
+// Objects made at one place, on a thread with a name.
+typedef struct { __unsafe_unretained NSMutableArray *to; int n; diag_kind_t kind; bool used; } making_t;
+__attribute__((noinline)) static void make(making_t m) {
+    for (int i = 0; i < m.n; i++) @autoreleasepool {
+        id o = [NSObject new];
+        diag_made(o, m.kind, __builtin_return_address(0));
+        if (m.used) diag_used(o);
+        [m.to addObject:o];
+    }
+}
+static void *make_on_thread(void *m) {
+    pthread_setname_np("Uploads");
+    make(*(making_t *)m);
+    return NULL;
+}
+static double tagged(const char *tag) {  // GB, in the last line
+    const char *s = strstr(strstr(line, "by tag: ") ?: "", tag);
+    return s ? atof(s + strlen(tag)) : 0;
+}
 static void app(NSNotificationName n) { [NSNotificationCenter.defaultCenter postNotificationName:n object:nil]; }
 
 int main(void) {
@@ -220,6 +239,75 @@ int main(void) {
         log_layer(layer, false);
         CHECK(strstr(line, "(windowed)") && strstr(line, "displaySyncEnabled no"));
         printf("  ok   layer_in_fullscreen_and_on_change\n");
+
+        // What the game's objects leave behind: 12 command buffers used before the sample and 30 in it, 20 never used, 5 drawables.
+        NSMutableArray *kept = [NSMutableArray array], *extra = [NSMutableArray array], *few = [NSMutableArray array];
+        making_t mk = {kept, 12, MADE_CB, true};
+        pthread_t th1;
+        pthread_create(&th1, NULL, make_on_thread, &mk);
+        pthread_join(th1, NULL);
+        make((making_t){few, 5, MADE_DRAWABLE, true});
+        make((making_t){extra, 20, MADE_CB, false});
+        make((making_t){nil, 50, MADE_BLIT, true});  // these went away
+        stay_begin();
+        make((making_t){extra, 30, MADE_CB, true});
+        id again = kept[3];
+        CFRetain((__bridge CFTypeRef)kept[0]);  // the first one used is the one it looks at
+        all[0] = 0;
+        log_stay();
+        CHECK(strstr(all, "boost: 12 command buffers still there 10 s or more after use, made on thread Uploads ("));
+        CHECK(strstr(all, ") at test_frames+0x") && strstr(all, " < ") && strstr(all, "; references to one: 2"));
+        CHECK(!strstr(all, "blit") && !strstr(all, "drawable") && strstr(all, "boost: ") == all && !strstr(all + 1, "boost: "));
+        CHECK(alive(MADE_CB) == 62 && alive(MADE_BLIT) == 0 && alive(MADE_DRAWABLE) == 5);
+        diag_states = 7;
+        log_memory();
+        CHECK(strstr(line, "command buffers: 62 alive, 7 with boost's state,"));
+        diag_used(again);  // counts once
+        stay_begin();
+        all[0] = 0;
+        log_stay();
+        CHECK(strstr(all, "boost: 30 command buffers") == all && strstr(all, "thread main (") && strstr(all, "boost: 12 command buffers"));
+        CFRelease((__bridge CFTypeRef)kept[0]);
+        again = nil;
+        [kept removeAllObjects], [extra removeAllObjects];
+        all[0] = 0;
+        log_stay();
+        CHECK(!all[0] && alive(MADE_CB) == 0);
+        printf("  ok   objects_that_stay\n");
+
+        // More places than there is room for: the rest together.
+        for (uintptr_t i = 1; i <= PLACES + 20; i++) {
+            id o = [NSObject new];
+            diag_made(o, MADE_CB, (void *)i);
+            diag_used(o);
+            [extra addObject:o];
+        }
+        stay_begin();
+        all[0] = 0;
+        log_stay();
+        CHECK(strstr(all, "command buffers still there") && strstr(all, " at other places; "));
+        CHECK(alive(MADE_CB) == PLACES + 20);
+        printf("  ok   objects_made_at_many_places\n");
+
+        // 256 MB from malloc, in small and large blocks; 512 MB with a tag; 256 MB with none; and 1 GB never written.
+        double ms = 0;
+        unsigned long regions = 0;
+        log_footprint();
+        const double tag0 = tagged("tag 240 "), none0 = tagged("no tag "), heap0 = tagged("malloc ");
+        static void *volatile blocks[1];
+        for (int i = 0; i < 128; i++) blocks[0] = memset(malloc(1 << 20), 1, 1 << 20);
+        for (int i = 0; i < 128 * 256; i++) blocks[0] = memset(malloc(4096), 1, 4096);
+        char *own = mmap(NULL, 512 << 20, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, VM_MAKE_TAG(240), 0);
+        char *plain = mmap(NULL, 256 << 20, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        char *untouched = mmap(NULL, 1 << 30, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, VM_MAKE_TAG(241), 0);
+        CHECK(own != MAP_FAILED && plain != MAP_FAILED && untouched != MAP_FAILED);
+        memset(own, 1, 512 << 20), memset(plain, 1, 256 << 20);
+        log_footprint();
+        printf("       %s\n", line);
+        CHECK(fabs(tagged("tag 240 ") - tag0 - 0.5) < 0.02 && fabs(tagged("no tag ") - none0 - 0.25) < 0.02 && !strstr(line, "tag 241"));
+        CHECK(fabs(tagged("malloc ") - heap0 - 0.25) < 0.04 && strstr(line, "by tag: tag 240"));
+        CHECK(sscanf(strstr(line, " (") ?: "", " (%lu regions in %lf ms", &regions, &ms) == 2 && regions > 100);
+        printf("  ok   footprint_by_use\n");
     }
     return failures ? 1 : 0;
 }

@@ -139,6 +139,17 @@ Splitting has known limits, all of them only for a command buffer that is split:
 Of the calls behind these limits, a scan of one game build's binary (SHA-256 starting `69f7f335c0ba`) found only `status`
 and `GPUEndTime` in use.
 
+**Uploads** (`src/passes.m`, with small passes or pass merging on). Metal leaves each command buffer and encoder it returns
+to the caller's autorelease pool. The game makes a command buffer for uploads, and a blit encoder in it, at the start of
+almost every frame, before its renderer makes the frame's pool. Nothing drained them, so about 50 of each a second stayed in
+memory until the game quit. Boost now makes the command buffers of the game's queue and their blit encoders in a pool of its
+own and holds the last 16 of the two together. A new one takes the place of one the GPU has finished, or else of a committed
+one, which Metal itself keeps until the GPU has finished it. If none is committed, the new one is left to the caller's
+pool, as it would be without boost. Boost holds so few because a queue takes only 64 unfinished command buffers and then makes the game
+wait for the next, and ones the game drops without committing count too. This relies on two things read in the game's code: at each of
+the three places where it makes a command buffer it retains it at once, and it uses a blit encoder only until it ends it. The
+label the game makes for each upload is a string of its own and still stays, some tens of bytes a frame.
+
 ## Game builds
 
 The library hashes the game's executable (SHA-256, off the main thread) and compares it with a list compiled into it
@@ -192,10 +203,21 @@ which GPU time is measured.
   merging and without small passes run as compute. Then how often a debug group's push or pop, or a `useResidencySet`,
   came between two passes that would have become one without it.
 - `memory: footprint 14.90 GB, compressed 2.10 GB, Metal 9.80 GB; boost keeps 76 textures (61.0 MB) for 76 views, command
-  buffers: 12 alive, 2 not committed, 3 on the GPU, small passes: 0 alive`: Metal is `currentAllocatedSize`. The rest is
-  what boost keeps. Alive counts the game's command buffers that still exist. Not committed are those of them being
+  buffers: 26 alive, 26 with boost's state, 2 not committed, 3 on the GPU, small passes: 0 alive`: Metal is
+  `currentAllocatedSize`. The rest is what boost keeps. Alive counts the game's command buffers that still exist, up to 16
+  of them kept by boost (see Uploads in [The boosts](#the-boosts)). With boost's state counts the state that boost
+  puts on each: more of those than command buffers would be boost's own leak. Not committed are those of them being
   encoded or dropped by the game, on the GPU are those committed in a sample and not completed. Numbers that grow from
   line to line are a leak.
+- `footprint by use: graphics 4.73 GB; dirty and compressed by tag: IOAccelerator 4.70 GB, malloc 4.60 GB, no tag
+  0.90 GB, ... (9120 regions in 70.0 ms)`: the graphics memory macOS charges the game for, then the 6 largest kinds of memory by the tag of their
+  region, as `vmmap` shows them. No tag is memory the game maps itself. Memory shared with the GPU can count in more than one
+  region, so the tags need not add up to the footprint. A background thread measures this, and the line says how long it took.
+- `46400 command buffers still there 10 s or more after use, made on thread main (259) at Path of Exile 2+0x3605f44 < Path of
+  Exile 2+0x361c4b4 < ...; references to one: 1`: the game's command buffers, blit encoders and drawables that stay long
+  after they were committed or made, by thread and by the calls that made them, newest call first, as offsets in the file.
+  Only for 10 or more from one place, and at most 8 lines. One reference and no owner in the game means an autorelease pool
+  that never drains.
 - `Metal layer (fullscreen): opaque yes, framebufferOnly yes, ...`: the settings of the layer the game presents on. Checked every
   30 seconds, logged once the game is fullscreen and when one changes.
 
@@ -206,7 +228,7 @@ together, after merging and without small passes run as compute.
 **Cost.** Frames are counted and timed on every present (one lock, no allocation, and two calls to the kernel for the page counts, about 1 µs a frame together). GPU time and errors need a completion handler on each
 command buffer, which costs the game's render thread about 0.5 µs per command buffer, so they are only measured for 10 seconds
 before each health line, about 3% of the time: on average well under 0.01% of a frame. Nothing is allocated on the GPU.
-The log adds about 5 KB at launch and under 1.5 KB per 5 minutes; past 512 KB it is renamed to `poe2-mac-boost.old.log` at
+The log adds about 5 KB at launch and about 2 KB per 5 minutes; past 512 KB it is renamed to `poe2-mac-boost.old.log` at
 the next launch and starts over, so the two never take more than about 1 MB.
 
 ## What it never touches
