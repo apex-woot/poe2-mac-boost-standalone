@@ -13,6 +13,9 @@ bool passes_install_early(id<MTLDevice> device, bool small_passes, bool merge_pa
 // Main queue, after compute_install: the command-buffer and encoder hooks.
 // small_passes: the game's one-draw blur/resample/depth passes with a known pixel shader (p2c_kinds.h) become compute
 // dispatches. merge_passes: consecutive render passes on the same attachments that load everything become one pass, and
-// a command buffer is split every 64 render passes. Both off: nothing is installed. A part whose Metal methods are
-// missing stays off as a whole. Call once on the main queue, after compute_install: these hooks wrap its hooks.
+// a command buffer is split after 64 render passes, then every 65. Both off: nothing is installed. A part whose Metal
+// methods are missing stays off as a whole. Call once on the main queue, after compute_install: these hooks wrap its hooks.
 void passes_install(id<MTLDevice> device, Class commandBufferClass, bool small_passes, bool merge_passes);
+
+// The textures small passes keep alive through their views, for the log: how many, their views, and the textures' bytes.
+void passes_kept(unsigned long *textures, unsigned long *views, unsigned long long *bytes);

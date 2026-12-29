@@ -14,17 +14,25 @@
 #import "diag.h"
 #import "hooks.h"
 #import "log.h"
+#import "passes.h"
 
-_Atomic unsigned long diag_small_passes, diag_merged_passes, diag_concurrent_encoders;
+_Atomic unsigned long diag_small_passes, diag_merged_passes, diag_concurrent_encoders, diag_cut_debug, diag_cut_residency,
+    diag_splits, diag_most_passes;
+_Atomic long diag_cbs, diag_cbs_open, diag_proxies;
+_Atomic bool diag_sampling;
 
 #ifdef BOOST_DEV
 #define HEALTH_EVERY 30.0  // dev build: often, to see it work
 #define SAMPLE_SECS 5.0
 #else
 #define HEALTH_EVERY 300.0  // a health line every 5 minutes
+#ifndef SAMPLE_SECS         // the tests set these two
 #define SAMPLE_SECS 10.0    // GPU time and errors measured for the 10 seconds before it
 #endif
+#endif
+#ifndef FIRST_SAMPLE
 #define FIRST_SAMPLE 20.0  // seconds after launch
+#endif
 
 // ---- The Mac, the GPU, the displays ------------------------------------------------------------------------------
 
@@ -169,18 +177,28 @@ static void log_settings_changes(void) {
 }
 
 // ---- How the game runs: frames, GPU time, GPU errors --------------------------------------------------------------
-// Frames are counted and timed all the time (one lock per frame). GPU time and GPU errors need a completion handler on each command
-// buffer, which costs the game's thread about 3 µs a command buffer (Metal allocates for it), so they are sampled: for
+// Frames are counted and timed all the time (one lock and two kernel calls per frame, about 1 us). GPU time and GPU
+// errors need a completion handler on each command buffer, which costs the game's thread about 3 µs a command buffer (Metal allocates for it), so they are sampled: for
 // SAMPLE_SECS every HEALTH_EVERY seconds, and once soon after launch. Averaged, about 0.01% of a frame.
 
 static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
-static _Atomic bool sampling;
 static unsigned long n_frames, n_cbs, n_errors;  // n_cbs, n_errors: in samples only
+static _Atomic unsigned long n_sent;             // command buffers committed in samples: over n_cbs, those not completed
+static _Atomic bool active = true;               // the game is the app in front; behind another it limits itself to 30 fps
+static unsigned long n_background;               // frames presented while it wasn't
+static _Atomic unsigned long made_pipelines, made_textures;  // the game's calls that make one, on any thread
 enum { FT_BINS = 346 };  // frame times from 1 ms to 1 s in steps of 2%: bin = 50 ln(ms)
 static uint32_t ft_hist[FT_BINS];
 static uint64_t last_present;
 static double gpu_busy, gpu_last_end;  // seconds of GPU time in samples (overlaps counted once), end of the latest command buffer
 static _Atomic unsigned long last_w, last_h;  // a recent presented drawable's size
+static __weak CAMetalLayer *game_layer;       // and its layer
+// Frames over SLOW_MS, by what happened in them, so that a stall can be told apart. PAGES (1 MB) or more read from disk or
+// decompressed count: a few are normal.
+#define SLOW_MS 50
+enum { PAGES = 64, MADE_PIPELINES = 0, MADE_TEXTURES, READ_PAGES, DECOMPRESSED, CAUSES };
+typedef struct { unsigned long frames, none, with[CAUSES], n[CAUSES]; } slow_t;
+static slow_t slow;
 static IMP o_commit, o_add_done, o_present, o_present_t, o_present_d;
 static _Thread_local bool in_present;  // -present may call -presentAfterMinimumDuration: count the frame once
 
@@ -207,20 +225,54 @@ static void (^done)(id<MTLCommandBuffer>) = ^(id<MTLCommandBuffer> cb) {
     if (err) note_error(cb, ne);
 };
 static void h_commit(id cb, SEL s) {
-    if (atomic_load_explicit(&sampling, memory_order_relaxed))
+    if (atomic_load_explicit(&diag_sampling, memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&n_sent, 1, memory_order_relaxed);
         ((void (*)(id, SEL, id))o_add_done)(cb, @selector(addCompletedHandler:), done);  // the real one, never another hook
+    }
     ((void (*)(id, SEL))o_commit)(cb, s);
 }
+static bool task_figures(task_vm_info_data_t *vi, task_events_info_data_t *ev) {  // about 0.4 us each; ev NULL: not wanted
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT, k = TASK_EVENTS_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)vi, &n) == KERN_SUCCESS &&
+           (!ev || task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)ev, &k) == KERN_SUCCESS);
+}
+// What this process has done so far, by cause.
+static void causes(unsigned long c[CAUSES]) {
+    task_vm_info_data_t vi = {0};
+    task_events_info_data_t ev = {0};
+    task_figures(&vi, &ev);
+    c[MADE_PIPELINES] = atomic_load(&made_pipelines), c[MADE_TEXTURES] = atomic_load(&made_textures);
+    c[READ_PAGES] = (unsigned)ev.pageins, c[DECOMPRESSED] = (unsigned)vi.decompressions;
+}
 static void count_frame(id drawable) {
+    unsigned long c[CAUSES];
+    static unsigned long last_c[CAUSES];
     os_unfair_lock_lock(&lk);
+    causes(c);  // under the lock: read before it, two threads presenting could store theirs in the wrong order
+    static bool was_active;
     const unsigned long n = n_frames++;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const double ms = (now - last_present) / 1e6;
-    if (last_present && ms <= 1000) ft_hist[ms > 1 ? (int)(50 * log(ms)) : 0]++;  // longer: the game wasn't presenting
-    last_present = now;
+    const bool front = atomic_load_explicit(&active, memory_order_relaxed);
+    if (!front) n_background++;
+    else if (last_present && was_active && ms <= 1000) {  // longer: the game wasn't presenting
+        ft_hist[ms > 1 ? (int)(50 * log(ms)) : 0]++;
+        if (ms > SLOW_MS) {
+            bool any = false;
+            for (int i = 0; i < CAUSES; i++) {
+                const unsigned long k = c[i] - last_c[i];
+                if (k < (i < READ_PAGES ? 1 : PAGES)) continue;
+                any = true, slow.with[i]++, slow.n[i] += k;
+            }
+            slow.frames++, slow.none += !any;
+        }
+    }
+    was_active = front, last_present = now;
+    memcpy(last_c, c, sizeof c);
     os_unfair_lock_unlock(&lk);
     if (n % 64 == 0 && [drawable respondsToSelector:@selector(texture)]) {  // the size, now and then
         id<MTLTexture> t = [(id<CAMetalDrawable>)drawable texture];
+        game_layer = [(id<CAMetalDrawable>)drawable layer];
         atomic_store_explicit(&last_w, t.width, memory_order_relaxed);
         atomic_store_explicit(&last_h, t.height, memory_order_relaxed);
     }
@@ -242,7 +294,42 @@ static void h_present_d(id d, SEL s, CFTimeInterval t) {
     ((void (*)(id, SEL, CFTimeInterval))o_present_d)(d, s, t);
 }
 
+// The calls that make a pipeline or a texture, counted. Of the many Metal has, these are the ones the game's code makes.
+typedef id (*pipeline_fn)(id, SEL, id, NSError **) BOOST_RETAINED;
+typedef id (*texture_fn)(id, SEL, MTLTextureDescriptor *) BOOST_RETAINED;
+static IMP o_render_pipeline, o_compute_pipeline, o_texture, o_heap_texture;
+#define ORIG(o) __atomic_load_n(&(o), __ATOMIC_ACQUIRE)
+BOOST_RETAINED static id h_render_pipeline(id d, SEL s, MTLRenderPipelineDescriptor *p, NSError **e) {
+    diag_count(&made_pipelines);
+    return ((pipeline_fn)ORIG(o_render_pipeline))(d, s, p, e);
+}
+BOOST_RETAINED static id h_compute_pipeline(id d, SEL s, id<MTLFunction> f, NSError **e) {
+    diag_count(&made_pipelines);
+    return ((pipeline_fn)ORIG(o_compute_pipeline))(d, s, f, e);
+}
+BOOST_RETAINED static id h_texture(id d, SEL s, MTLTextureDescriptor *t) {
+    diag_count(&made_textures);
+    return ((texture_fn)ORIG(o_texture))(d, s, t);
+}
+BOOST_RETAINED static id h_heap_texture(id h, SEL s, MTLTextureDescriptor *t) {
+    diag_count(&made_textures);
+    return ((texture_fn)ORIG(o_heap_texture))(h, s, t);
+}
+static void count_making(id<MTLDevice> dev) {
+    Class c = [(id)dev class];
+    boost_swap(c, @selector(newRenderPipelineStateWithDescriptor:error:), (IMP)h_render_pipeline, &o_render_pipeline);
+    boost_swap(c, @selector(newComputePipelineStateWithFunction:error:), (IMP)h_compute_pipeline, &o_compute_pipeline);
+    boost_swap(c, @selector(newTextureWithDescriptor:), (IMP)h_texture, &o_texture);
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];  // a throwaway heap, for its class
+    hd.size = 16384;
+    hd.storageMode = MTLStorageModePrivate;
+    boost_swap([(id)[dev newHeapWithDescriptor:hd] class], @selector(newTextureWithDescriptor:), (IMP)h_heap_texture, &o_heap_texture);
+}
+
+static id<MTLDevice> gpu;
 void diag_install(Class c, id<MTLDevice> dev) {
+    gpu = dev;
+    count_making(dev);
     Method m = class_getInstanceMethod(c, @selector(addCompletedHandler:));
     o_add_done = m ? method_getImplementation(m) : NULL;
     if (!o_add_done || !boost_swap(c, @selector(commit), (IMP)h_commit, &o_commit))
@@ -265,31 +352,97 @@ void diag_install(Class c, id<MTLDevice> dev) {
 
 static double footprint_gb(void) {
     task_vm_info_data_t vi;
-    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS ? vi.phys_footprint / 1073741824.0 : -1;
+    return task_figures(&vi, NULL) ? vi.phys_footprint / 1073741824.0 : -1;
 }
 
-typedef struct { double t, busy; unsigned long frames, cbs, errors, small, merged, conc; uint32_t ft[FT_BINS]; } snap_t;
+// ---- The sizes the game renders at -------------------------------------------------------------------------------
+
+enum { SIZES = 64, SIZES_SHOWN = 8 };
+typedef struct { unsigned long w, h, n; } size_count_t;
+static size_count_t sizes[SIZES];  // in this sample; n 0: free
+static unsigned long sizes_rest;   // passes of sizes past those
+void diag_pass_size(MTLRenderPassDescriptor *d) {
+    for (int i = 0; i < 8; i++) {
+        MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[i];
+        id<MTLTexture> t = a.texture;
+        if (!t) continue;
+        const unsigned long w = MAX(t.width >> a.level, 1u), h = MAX(t.height >> a.level, 1u);
+        os_unfair_lock_lock(&lk);
+        int k = 0;
+        while (k < SIZES && sizes[k].n && (sizes[k].w != w || sizes[k].h != h)) k++;
+        if (k < SIZES) sizes[k] = (size_count_t){w, h, sizes[k].n + 1};
+        else sizes_rest++;
+        os_unfair_lock_unlock(&lk);
+        return;  // all attachments of a pass have one size, or it renders at the smallest
+    }
+}
+static int by_area(const void *a, const void *b) {
+    const size_count_t *x = a, *y = b;
+    const unsigned long p = x->w * x->h, q = y->w * y->h;
+    return (p < q) - (p > q);
+}
+// The sample's sizes, largest first, and starts over. cut_debug, cut_residency: in the sample too.
+static void log_sizes(unsigned long frames, unsigned long cut_debug, unsigned long cut_residency) {
+    size_count_t s[SIZES];
+    os_unfair_lock_lock(&lk);
+    memcpy(s, sizes, sizeof s);
+    unsigned long rest = sizes_rest, more = 0;
+    memset(sizes, 0, sizeof sizes);
+    sizes_rest = 0;
+    os_unfair_lock_unlock(&lk);
+    if (!frames || !s[0].n) return;
+    int n = 0;
+    while (n < SIZES && s[n].n) n++;
+    qsort(s, n, sizeof *s, by_area);
+    char out[512] = "";
+    for (int i = 0; i < n; i++) {
+        const size_t at = strlen(out);
+        if (i < SIZES_SHOWN) snprintf(out + at, sizeof out - at, "%s%lux%lu x%.1f", i ? ", " : "", s[i].w, s[i].h, (double)s[i].n / frames);
+        else more++, rest += s[i].n;
+    }
+    if (rest) snprintf(out + strlen(out), sizeof out - strlen(out), ", %lu%s smaller sizes x%.1f", more, n == SIZES ? "+" : "", (double)rest / frames);
+    boost_log("boost: render passes per frame: %s; drawable %lux%lu; merges prevented by a debug group %.1f, by a residency set %.1f",
+              out, atomic_load(&last_w), atomic_load(&last_h), (double)cut_debug / frames, (double)cut_residency / frames);
+}
+
+typedef struct { double t, busy; unsigned long frames, background, cbs, errors, small, merged, conc, splits, cut_debug, cut_residency; slow_t slow; uint32_t ft[FT_BINS]; } snap_t;
 static snap_t snap(void) {
     snap_t s;
     s.t = CACurrentMediaTime();
     os_unfair_lock_lock(&lk);
-    s.busy = gpu_busy, s.frames = n_frames, s.cbs = n_cbs, s.errors = n_errors;
+    s.busy = gpu_busy, s.frames = n_frames, s.background = n_background, s.cbs = n_cbs, s.errors = n_errors, s.slow = slow;
     memcpy(s.ft, ft_hist, sizeof s.ft);
     os_unfair_lock_unlock(&lk);
     s.small = atomic_load(&diag_small_passes), s.merged = atomic_load(&diag_merged_passes), s.conc = atomic_load(&diag_concurrent_encoders);
+    s.splits = atomic_load(&diag_splits);
+    s.cut_debug = atomic_load(&diag_cut_debug), s.cut_residency = atomic_load(&diag_cut_residency);
     return s;
 }
+// The settings of the layer the game presents on that decide how macOS shows it: once it is fullscreen, and when they change.
+static void log_layer(CAMetalLayer *l, bool fullscreen) {
+    static NSString *last;
+    if (!l || (!last && !fullscreen)) return;
+    NSString *now = [NSString stringWithFormat:@"opaque %s, framebufferOnly %s, maximumDrawableCount %lu, displaySyncEnabled %s, pixelFormat %lu, presentsWithTransaction %s, contentsGravity %@",
+                     l.opaque ? "yes" : "no", l.framebufferOnly ? "yes" : "no", (unsigned long)l.maximumDrawableCount, l.displaySyncEnabled ? "yes" : "no",
+                     (unsigned long)l.pixelFormat, l.presentsWithTransaction ? "yes" : "no", l.contentsGravity];
+    if ([now isEqualToString:last]) return;
+    last = now;
+    boost_log("boost: Metal layer (%s): %s", fullscreen ? "fullscreen" : "windowed", now.UTF8String);
+}
+static NSWindow *game_window(void) {  // main thread
+    for (NSWindow *w in NSApp.windows)
+        if (w.isVisible && w.contentView.frame.size.width >= 200) return w;
+    return nil;
+}
+static bool is_fullscreen(NSWindow *w) { return (w.styleMask & NSWindowStyleMaskFullScreen) != 0; }
 static void log_window(void) {  // main thread
-    for (NSWindow *w in NSApp.windows) {
-        if (!w.isVisible || w.contentView.frame.size.width < 200) continue;
-        NSScreen *sc = w.screen;
-        const NSUInteger i = sc ? [NSScreen.screens indexOfObject:sc] : NSNotFound;
-        boost_log("boost: window %.0fx%.0f points, %s, on display %ld; drawable %lux%lu", w.contentView.frame.size.width,
-                  w.contentView.frame.size.height, (w.styleMask & NSWindowStyleMaskFullScreen) ? "fullscreen" : "windowed",
-                  i == NSNotFound ? 0L : (long)i + 1, atomic_load(&last_w), atomic_load(&last_h));
-        return;
-    }
+    NSWindow *w = game_window();
+    if (!w) return;
+    NSScreen *sc = w.screen;
+    const NSUInteger i = sc ? [NSScreen.screens indexOfObject:sc] : NSNotFound;
+    boost_log("boost: window %.0fx%.0f points, %s, on display %ld; drawable %lux%lu", w.contentView.frame.size.width,
+              w.contentView.frame.size.height, is_fullscreen(w) ? "fullscreen" : "windowed",
+              i == NSNotFound ? 0L : (long)i + 1, atomic_load(&last_w), atomic_load(&last_h));
 }
 // Frame times between two snapshots, each to within 1%. A hitch is a frame over twice the median and over 25 ms.
 static void frame_times(char *out, size_t size, const snap_t *a, const snap_t *b) {
@@ -306,7 +459,33 @@ static void frame_times(char *out, size_t size, const snap_t *a, const snap_t *b
         if (median && ms > 2 * median && ms > 25) hitches += n;
         worst = ms;
     }
-    snprintf(out, size, "frame time median %.1f / 99%% %.1f / worst %.1f ms, %lu hitches", median, p99, worst, hitches);
+    if (!total) snprintf(out, size, "no frame times");
+    else snprintf(out, size, "frame time median %.1f / 99%% %.1f / worst %.1f ms, %lu hitches", median, p99, worst, hitches);
+    const unsigned long bg = b->background - a->background;
+    if (bg) snprintf(out + strlen(out), size - strlen(out), " (without %lu frames in the background)", bg);
+}
+static void log_slow(const snap_t *a, const snap_t *b) {
+    const slow_t *x = &a->slow, *y = &b->slow;
+    if (y->frames == x->frames) return;
+#define SLOW(i) y->with[i] - x->with[i], y->n[i] - x->n[i]
+    boost_log("boost: %lu frames over %d ms: %lu made pipelines (%lu), %lu made textures (%lu), %lu read from disk (%lu pages), "
+              "%lu decompressed memory (%lu pages), %lu none of these", y->frames - x->frames, SLOW_MS,
+              SLOW(MADE_PIPELINES), SLOW(MADE_TEXTURES), SLOW(READ_PAGES), SLOW(DECOMPRESSED), y->none - x->none);
+#undef SLOW
+}
+static void log_memory(void) {
+    task_vm_info_data_t vi = {0};
+    task_figures(&vi, NULL);
+    unsigned long textures, views, cbs;
+    unsigned long long bytes;
+    passes_kept(&textures, &views, &bytes);
+    os_unfair_lock_lock(&lk);
+    cbs = n_cbs;
+    os_unfair_lock_unlock(&lk);
+    boost_log("boost: memory: footprint %.2f GB, compressed %.2f GB, Metal %.2f GB; boost keeps %lu textures (%.1f MB) for %lu views, "
+              "command buffers: %ld alive, %ld not committed, %ld on the GPU, small passes: %ld alive",
+              vi.phys_footprint / 1073741824.0, vi.compressed / 1073741824.0, gpu.currentAllocatedSize / 1073741824.0, textures,
+              bytes / 1048576.0, views, atomic_load(&diag_cbs), atomic_load(&diag_cbs_open), (long)(atomic_load(&n_sent) - cbs), atomic_load(&diag_proxies));
 }
 // what: "health" (since the last health line) or "session". a..b: the whole period (fps, the parts); g: frames and seconds the GPU was sampled.
 static void log_health(const char *what, snap_t a, snap_t b, double g_secs, unsigned long g_frames, double g_busy, unsigned long g_cbs) {
@@ -322,12 +501,17 @@ static void log_health(const char *what, snap_t a, snap_t b, double g_secs, unsi
         boost_log("boost: %s (%.1f min): no frames presented, GPU errors %lu, memory %.1f GB", what, secs / 60, b.errors, footprint_gb());
         return;
     }
-    char ft[120];
+    static unsigned long session_most;
+    unsigned long most = atomic_exchange(&diag_most_passes, 0);
+    session_most = MAX(session_most, most);
+    if (!strcmp(what, "session")) most = session_most;
+    char ft[200];
     frame_times(ft, sizeof ft, &a, &b);
     boost_log("boost: %s (%.1f min): %.1f fps, %s, %s, small passes %.1f / merged %.1f / concurrent compute %.1f per frame, "
-              "GPU errors %lu, memory %.1f GB, thermal %s, Low Power Mode %s",
+              "splits %lu (%.1f per frame), at most %lu render passes in a command buffer, GPU errors %lu, memory %.1f GB, thermal %s, Low Power Mode %s",
               what, secs / 60, f / secs, ft, gpu, (double)(b.small - a.small) / f, (double)(b.merged - a.merged) / f,
-              (double)(b.conc - a.conc) / f, b.errors, footprint_gb(), thermal_name(pi.thermalState), pi.lowPowerModeEnabled ? "on" : "off");
+              (double)(b.conc - a.conc) / f, b.splits - a.splits, (double)(b.splits - a.splits) / f, most, b.errors, footprint_gb(), thermal_name(pi.thermalState), pi.lowPowerModeEnabled ? "on" : "off");
+    log_slow(&a, &b);
 }
 
 static snap_t start_snap, prev_snap;
@@ -342,17 +526,28 @@ static void session_summary(void) {
 // Main queue: samples the GPU for SAMPLE_SECS, then logs the health line for the period since the last one.
 static void sample_and_log(void) {
     const snap_t s0 = snap();
-    atomic_store(&sampling, true);
+    atomic_store(&diag_sampling, true);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SAMPLE_SECS * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        atomic_store(&sampling, false);
+        atomic_store(&diag_sampling, false);
         const snap_t s1 = snap();
         const double gs = s1.t - s0.t, gb = s1.busy - s0.busy;
         const unsigned long gf = s1.frames - s0.frames, gc = s1.cbs - s0.cbs;
         tot_g_secs += gs, tot_g_busy += gb, tot_g_frames += gf, tot_g_cbs += gc;
         log_health("health", prev_snap, s1, gs, gf, gb, gc);
+        log_sizes(gf, s1.cut_debug - s0.cut_debug, s1.cut_residency - s0.cut_residency);
+        log_memory();
         log_window();
         prev_snap = s1;
     });
+}
+
+static void watch_active(void) {
+    atomic_store(&active, !NSApp || NSApp.isActive);
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) { (void)n; atomic_store(&active, true); }];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) { (void)n; atomic_store(&active, false); }];
 }
 
 void diag_start(boost_settings_t s, bool on) {
@@ -372,13 +567,17 @@ void diag_start(boost_settings_t s, bool on) {
     }];
     [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *n) { (void)n; log_displays("changed"); }];
-    // The game's graphics settings, every 30 seconds (it writes them when they change and when it quits).
+    // The game's graphics settings, every 30 seconds (it writes them when they change and when it quits), and its layer's.
     dispatch_source_t cfg = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     dispatch_source_set_timer(cfg, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), 30 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
-    dispatch_source_set_event_handler(cfg, ^{ log_settings_changes(); });
+    dispatch_source_set_event_handler(cfg, ^{
+        log_settings_changes();
+        dispatch_async(dispatch_get_main_queue(), ^{ log_layer(game_layer, is_fullscreen(game_window())); });
+    });
     dispatch_resume(cfg);
     cfg_timer = cfg;
     if (!on) return;
+    watch_active();
     start_snap = prev_snap = snap();
     // The first sample soon after launch (GPU errors show at once), then every HEALTH_EVERY seconds.
     dispatch_source_t h = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -393,5 +592,5 @@ void diag_start(boost_settings_t s, bool on) {
 }
 
 #ifdef DIAG_BENCH
-void diag_bench_sampling(bool on) { atomic_store(&sampling, on); }
+void diag_bench_sampling(bool on) { atomic_store(&diag_sampling, on); }
 #endif

@@ -79,6 +79,7 @@ Boost hooks Metal and one CoreGraphics call. It never patches code.
   (`newTextureWithDescriptor:` and the shader and pipeline creation methods) also go in at load, before the game makes its
   first textures and pipelines, because they have to see every one. The command-buffer, encoder and render-pass hooks
   (concurrent compute, small passes, pass merging) go in from the main queue a moment later, once the library can learn the classes from a Metal device.
+  So do the diagnostics' hooks, among them ones that only count the calls the game makes a pipeline or a texture with.
 
 ## The boosts
 
@@ -115,14 +116,28 @@ them. The kernels are independent reimplementations of standard post-processing 
 upsample); they recognise the game's shaders by hash and contain none of the game's code. A pass whose pipeline runs one
 of them is given a proxy encoder. If the pass turns out to be the usual fullscreen quad, the draw becomes a dispatch
 (consecutive passes share one compute encoder); anything else makes the proxy open the real render pass and replay what it
-recorded. Six kernels match the game's output bit for bit; one is within 0.009.
+recorded. A mip level or array slice is written through a texture view, which keeps its texture alive, so boost lets go of
+views it hasn't used for 2 seconds, those of at most two textures at a time. Six kernels match the game's output bit for
+bit; one is within 0.009.
 
 **Pass merging** (`src/passes.m`). A render pass that loads every attachment the previous pass stored continues that
 pass's encoder, so the two become one; `endEncoding` is deferred until it is clear whether the next pass continues it.
 The same switch turns on command-buffer splitting: on the measured GPU, the 81st render pass of a command buffer
 stalls it for about 0.7–0.9 ms, and the game puts about 120 passes in one. When a command buffer reaches 64 render passes
-its remaining work goes into a fresh buffer on the same queue, and all the parts are committed back to back when the game
-commits, so the order is kept.
+(small passes run as compute don't count, because compute encoders don't bring the stall on), its remaining work goes
+into a fresh buffer on the same queue, and all the parts are committed back to back when the game commits, so the order
+is kept.
+
+Splitting has known limits, all of them only for a command buffer that is split:
+
+- The game's own buffer is the first part, so its `status`, `error` and `GPUEndTime` describe only that part.
+  `waitUntilCompleted` and the handlers do wait for the last one.
+- A buffer reserved with `enqueue` can deadlock, because its later parts are queued behind buffers enqueued after it.
+- A queue made for only a few command buffers can block when boost asks it for the next part.
+- A residency set added after the second split does not reach the parts in the middle.
+
+Of the calls behind these limits, a scan of one game build's binary (SHA-256 starting `69f7f335c0ba`) found only `status`
+and `GPUEndTime` in use.
 
 ## Game builds
 
@@ -150,15 +165,48 @@ Boost logs enough to diagnose a report from a Mac it was never tested on (`src/d
   and the game's graphics settings (the config's `[DISPLAY]` section only: `[LOGIN]` holds account details and is never read).
 - **While the game runs:** each GPU error (the first 10, then every 100th), graphics-setting changes (checked every
   30 seconds), thermal-state and Low Power Mode changes, and display changes.
-- **Every 5 minutes, and once 20 seconds after launch:** a health line: fps, GPU busy time and GPU time per frame,
-  command buffers per frame, how often each part acted per frame (small passes, merged passes, concurrent compute
-  encoders), GPU errors, the game's memory footprint, thermal state; then the game window's size, mode and display, and
+- **Every 5 minutes, and once 20 seconds after launch:** a health line: fps, frame times, GPU busy time and GPU time per
+  frame, command buffers per frame, how often each part acted per frame (small passes, merged passes, concurrent compute
+  encoders, command buffer splits), GPU errors, the game's memory footprint, thermal state; then the game window's size, mode and display, and
   the drawable's size. A session line with the same figures is logged when the game quits.
 
-**Cost.** Frames are counted on every present (one lock). GPU time and errors need a completion handler on each command
-buffer, which costs the game's render thread about 0.5 µs per command buffer, so they are only measured for 10 seconds
+**Frame times.** A frame time is the time between two presents, taken when the frame is handed to the display system,
+not when it appears on screen. Each health line has the median, the 99th percentile (1 frame in 100 took longer) and the
+worst since the line before, to within 1%, and the number of hitches: frames that took over twice the median and over
+25 ms. Times over 1 s are left out, because the game wasn't presenting then. For example `frame time median 14.4 / 99%
+17.6 / worst 48.0 ms, 5 hitches`.
+
+While another app is in front the game limits itself to 30 fps, so frames presented then are left out of these figures and
+counted apart: `5 hitches (without 812 frames in the background)`. The fps figure covers all frames.
+
+**The lines after the health line.** The render sizes, merges and command buffers on the GPU come from the 10 seconds in
+which GPU time is measured.
+
+- `24 frames over 50 ms: 10 made pipelines (35), 8 made textures (120), 5 read from disk (2300 pages), 3 decompressed
+  memory (8000 pages), 6 none of these`: what else happened during the slow frames since the line before, on any thread
+  of the game. A frame can count under several. Pages (16 KB) count from 64 in a frame, because a few are normal. The line
+  is left out when no frame was that slow. Pipelines point to shader compiling, textures to reallocation, and pages to
+  too little memory or to loading.
+- `render passes per frame: 4112x2580 x3.0, 1728x1084 x9.2, ...; drawable 4112x2580; merges prevented by a debug group
+  1.0, by a residency set 0.0`: the sizes of the colour targets of real render passes, largest first, at most 8, after
+  merging and without small passes run as compute. Then how often a debug group's push or pop, or a `useResidencySet`,
+  came between two passes that would have become one without it.
+- `memory: footprint 14.90 GB, compressed 2.10 GB, Metal 9.80 GB; boost keeps 76 textures (61.0 MB) for 76 views, command
+  buffers: 12 alive, 2 not committed, 3 on the GPU, small passes: 0 alive`: Metal is `currentAllocatedSize`. The rest is
+  what boost keeps. Alive counts the game's command buffers that still exist. Not committed are those of them being
+  encoded or dropped by the game, on the GPU are those committed in a sample and not completed. Numbers that grow from
+  line to line are a leak.
+- `Metal layer (fullscreen): opaque yes, framebufferOnly yes, ...`: the settings of the layer the game presents on. Checked every
+  30 seconds, logged once the game is fullscreen and when one changes.
+
+**Splits.** `splits 3 (0.0 per frame), at most 43 render passes in a command buffer` in the health and session lines: how
+often a command buffer was split, and the most real render passes in one of the game's command buffers, all its parts
+together, after merging and without small passes run as compute.
+
+**Cost.** Frames are counted and timed on every present (one lock, no allocation, and two calls to the kernel for the page counts, about 1 µs a frame together). GPU time and errors need a completion handler on each
+command buffer, which costs the game's render thread about 0.5 µs per command buffer, so they are only measured for 10 seconds
 before each health line, about 3% of the time: on average well under 0.01% of a frame. Nothing is allocated on the GPU.
-The log adds about 5 KB at launch and under 1 KB per 5 minutes; past 512 KB it is renamed to `poe2-mac-boost.old.log` at
+The log adds about 5 KB at launch and under 1.5 KB per 5 minutes; past 512 KB it is renamed to `poe2-mac-boost.old.log` at
 the next launch and starts over, so the two never take more than about 1 MB.
 
 ## What it never touches
@@ -173,7 +221,7 @@ the next launch and starts over, so the two never take more than about 1 MB.
 ## Tests
 
 `make test` runs the shared-launch module against fake `localconfig.vdf` files (every cell of the table above, both
-install orders), the settings and notch-record readers, the build list, a launcher test (the environment it builds for each
+install orders), the settings and notch-record readers, the build list, the figures of the health lines, a launcher test (the environment it builds for each
 combination of installed libraries), a load test with a hardened host that uses the game's bundle id, tests of the
 concurrent-compute and pass hooks and kernels on a stand-in host, and the app's command line against a temporary home and
 a stand-in Steam folder. Nothing in the tests touches the real Steam or the real game.

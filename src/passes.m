@@ -4,8 +4,8 @@
 // Command-buffer splitting. Measured on an M3 Max (macOS 27.3): the 81st render pass of a command buffer stalls the GPU
 // for ~0.7-0.9 ms (reproduced in a standalone Metal program on an otherwise idle GPU). PoE2 encodes ~120 small
 // post-processing passes (blur and mip chains) in one command buffer, so it pays that stall every frame. When an
-// "Engine Command Queue" command buffer reaches 64 render passes, its remaining work goes into a fresh command buffer
-// on the same queue. Everything the game calls on its command buffer afterwards (encoders, events, present, residency
+// "Engine Command Queue" command buffer reaches 64 render passes (small passes run as compute don't count), its
+// remaining work goes into a fresh command buffer on the same queue. Everything the game calls on its command buffer afterwards (encoders, events, present, residency
 // sets) goes to the newest part; when the game commits, all parts are committed back to back, so the queue keeps the
 // order (the game encodes command buffers on several threads in parallel and commits them in order on one thread).
 // Completion and scheduled handlers are attached to the last part and still receive the game's own command buffer.
@@ -43,32 +43,46 @@ static bool p2c_on, merge_on;
 static int split_at;  // render passes per command buffer part; 0: no splitting
 static id<MTLDepthStencilState> default_ds;
 
+typedef struct { const void *tex; NSUInteger level, slice, plane; } MergeTarget;
+typedef struct { MergeTarget at[10]; } MergeSig;  // a pass's attachments: 8 colour, depth, stencil; zero where there is none
+
 @interface BoostSplit : NSObject {
 @public
     id<MTLCommandBuffer> cur;  // nil until split: the part being encoded now
     NSMutableArray *parts;     // earlier parts after the game's own buffer, committed in order
-    int render_passes;
+    int render_passes;  // in that part, not counting small passes run as compute
+    unsigned long all_passes;  // the same in all parts
     bool committed;
     NSMutableArray *completed, *scheduled, *residency;  // blocks / residency sets the game added
     id<MTLRenderCommandEncoder> open_enc;               // a render pass the game ended, kept open for a merge
     __weak id<MTLRenderCommandEncoder> merge_enc;       // the encoder whose next endEncoding is deferred
-    NSString *open_sig;                                 // its attachments
+    MergeSig open_sig;                                  // its attachments (set whenever merge_enc or open_enc is)
     id<MTLComputeCommandEncoder> cenc;                  // compute encoder holding converted passes, still open
     bool unretained;                                    // the game's buffer does not retain what it uses (parts always do)
     NSMutableArray *views;                              // then: our texture views it uses, until the GPU is done (h_commit)
+    _Atomic unsigned long *cut;                         // what closed the last pass, if the next could have continued it: its count
 }
 @end
 @implementation BoostSplit
+- (void)dealloc {
+    diag_add(&diag_cbs, -1);
+    if (!committed) diag_add(&diag_cbs_open, -1);
+}
 @end
 
 static const void *K_SPLIT = &K_SPLIT;
 static __weak id<MTLCommandQueue> engine;
+static os_unfair_lock cur_lk = OS_UNFAIR_LOCK_INIT;  // BoostSplit.cur once committed: its completion handler lets go of it
 // Helpers that return objects on the game's threads return them +1 (BOOST_RETAINED), so nothing they return is left in
 // an autorelease pool that may never drain.
 BOOST_RETAINED static BoostSplit *state(id cb) { return objc_getAssociatedObject(cb, K_SPLIT); }
 BOOST_RETAINED static id target(id cb) {
     BoostSplit *st = state(cb);
-    return st && st->cur ? st->cur : cb;
+    if (!st) return cb;
+    os_unfair_lock_lock(&cur_lk);
+    id cur = st->cur;
+    os_unfair_lock_unlock(&cur_lk);
+    return cur ? cur : cb;
 }
 
 // Originals. None of the hooked methods is a new…/copy… method (all return autoreleased objects or nothing), except
@@ -86,6 +100,8 @@ static id adopt(id q, id cb) {
     if (!eq && [[(id<MTLCommandQueue>)q label] isEqualToString:@"Engine Command Queue"]) engine = eq = q;
     if (q != eq) return cb;
     BoostSplit *st = [BoostSplit new];
+    diag_add(&diag_cbs, 1);
+    diag_add(&diag_cbs_open, 1);
     st->unretained = ![(id<MTLCommandBuffer>)cb retainedReferences];
     objc_setAssociatedObject(cb, K_SPLIT, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return cb;
@@ -102,6 +118,7 @@ static void end_real(id e) {  // a render encoder's own endEncoding, past the me
 }
 static void flush(BoostSplit *st) {
     if (!st) return;
+    st->cut = NULL;
     if (st->cenc) {
         id<MTLComputeCommandEncoder> c = st->cenc;
         st->cenc = nil;
@@ -111,8 +128,14 @@ static void flush(BoostSplit *st) {
     id<MTLRenderCommandEncoder> e = st->open_enc;
     st->open_enc = nil;
     st->merge_enc = nil;
-    st->open_sig = nil;
     end_real(e);
+}
+// The same for a call that is no work of its own: a pass it closes may be one the next pass could have continued (h_rend).
+static void flush_for(BoostSplit *st, _Atomic unsigned long *cut) {
+    if (!st) return;
+    cut = st->open_enc ? cut : st->cut;
+    flush(st);
+    st->cut = cut;
 }
 static void split(id cb, BoostSplit *st) {
     flush(st);
@@ -126,12 +149,33 @@ static void split(id cb, BoostSplit *st) {
         [st->parts addObject:st->cur];
     }
     st->cur = next;
-    st->render_passes = 0;
+    st->render_passes = 0;  // the one about to open is not counted: later parts have 65
+    diag_count(&diag_splits);
+}
+// A real render pass is about to open. Small passes run as compute don't count: the stall is the 81st render pass's,
+// however many compute encoders are in between.
+static void count_pass(id cb, BoostSplit *st) {
+    st->all_passes++;
+    if (split_at > 0 && ++st->render_passes > split_at) split(cb, st);
 }
 
 // --- small passes as compute -----------------------------------------------------------------------------------------
 static id<MTLComputePipelineState> k_kind[P2C_KINDS], k_clear;
-static NSMapTable *p2c_views;  // texture -> {level/slice -> view}; emptied every 2 s (see p2c_view)
+@interface BoostViews : NSObject {
+@public
+    id<MTLTexture> tex;
+    NSMutableDictionary *views;  // level/slice -> view
+    uint64_t used;               // when p2c_view was last asked for one
+    NSUInteger bytes;            // the texture's size
+    __unsafe_unretained BoostViews *older, *newer;  // in the order of use; p2c_views holds them
+}
+@end
+@implementation BoostViews
+@end
+static NSMapTable *p2c_views;  // texture -> its BoostViews; dropped once unused for 2 s (see p2c_view)
+static __unsafe_unretained BoostViews *p2c_oldest, *p2c_newest;  // of those, by last use
+static unsigned long p2c_n_views;       // all of theirs
+static unsigned long long p2c_n_bytes;  // and the textures' sizes
 static os_unfair_lock p2c_lk = OS_UNFAIR_LOCK_INIT;
 static Class p2c_render_class;
 typedef struct { int32_t ox, oy; uint32_t w, h; } P2CPass;
@@ -143,31 +187,59 @@ static int p2c_kernel_of(id pso) {
         if (h == p2c_kinds[i].fs) return k_kind[i] ? i : -1;
     return -1;
 }
+static void p2c_unlink(BoostViews *m) {
+    if (m->older) m->older->newer = m->newer; else p2c_oldest = m->newer;
+    if (m->newer) m->newer->older = m->older; else p2c_newest = m->older;
+}
+static void p2c_link(BoostViews *m) {  // as the newest
+    m->older = p2c_newest;
+    m->newer = nil;
+    if (p2c_newest) p2c_newest->newer = m; else p2c_oldest = m;
+    p2c_newest = m;
+}
 BOOST_RETAINED static id<MTLTexture> p2c_view(id<MTLTexture> t, NSUInteger level, NSUInteger slice) {
     if (level == 0 && slice == 0 && t.textureType == MTLTextureType2D) return t;
     os_unfair_lock_lock(&p2c_lk);
     // A view holds its parent texture, so the weak key never let go and every texture that ever had a view stayed
-    // alive: GPU memory grew to ~60 GB over a play session. The cache is emptied every 2 s; views are cheap to remake
-    // and command buffers in flight hold the ones they use (one without retained references: BoostSplit.views).
-    static uint64_t cleared;
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (now - cleared > 2000000000ull) {
-        [p2c_views removeAllObjects];
-        cleared = now;
-    }
-    NSMutableDictionary *m = [p2c_views objectForKey:t];
-    if (!m) {
-        m = [NSMutableDictionary new];  // not autoreleased: it would hold the views, and they their textures
-        [p2c_views setObject:m forKey:t];
-    }
-    NSNumber *key = @(level << 16 | slice);
-    id<MTLTexture> v = m[key];
-    if (!v) {
-        v = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
-        if (v) m[key] = v;
+    // alive: GPU memory grew to ~60 GB over a play session. So each call drops the views of the textures longest unused, if
+    // that is 2 s: at most two textures a call, so the work never piles up in one frame, but more than the one a call can
+    // add, so what a burst leaves behind goes too.
+    // Command buffers in flight hold the views they use (one without retained references: BoostSplit.views).
+    id<MTLTexture> v;
+    @autoreleasepool {  // what the collections autorelease must not wait for the game's pool
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        BoostViews *m;
+        for (int i = 0; i < 2 && (m = p2c_oldest) && now - m->used > 2000000000ull; i++) {
+            p2c_unlink(m);
+            p2c_n_views -= m->views.count, p2c_n_bytes -= m->bytes;
+            [p2c_views removeObjectForKey:m->tex];
+        }
+        m = [p2c_views objectForKey:t];
+        if (m) p2c_unlink(m);
+        else {
+            m = [BoostViews new];
+            m->tex = t;
+            m->views = [NSMutableDictionary new];
+            m->bytes = t.allocatedSize;
+            p2c_n_bytes += m->bytes;
+            [p2c_views setObject:m forKey:t];
+        }
+        p2c_link(m);
+        m->used = now;
+        NSNumber *key = @(level << 16 | slice);
+        v = m->views[key];
+        if (!v) {
+            v = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
+            if (v) m->views[key] = v, p2c_n_views++;
+        }
     }
     os_unfair_lock_unlock(&p2c_lk);
     return v;
+}
+void passes_kept(unsigned long *textures, unsigned long *views, unsigned long long *bytes) {
+    os_unfair_lock_lock(&p2c_lk);
+    *textures = p2c_views.count, *views = p2c_n_views, *bytes = p2c_n_bytes;
+    os_unfair_lock_unlock(&p2c_lk);
 }
 static bool p2c_candidate(MTLRenderPassDescriptor *d) {
     MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[0];
@@ -178,10 +250,12 @@ static bool p2c_candidate(MTLRenderPassDescriptor *d) {
     if (t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray) return false;
     return (t.usage & MTLTextureUsageShaderWrite) != 0;
 }
-// Converted passes write their results with compute: the game's small colour targets get write usage (h_newtex).
+// Converted passes write their results with compute: the game's small colour targets get write usage (h_newtex). Metal
+// allows it on no memoryless texture and aborts on a lossy one.
 BOOST_RETAINED static MTLTextureDescriptor *writable(MTLTextureDescriptor *d) {
     if (!(d.usage & MTLTextureUsageRenderTarget) || (d.usage & MTLTextureUsageShaderWrite) || d.sampleCount != 1 ||
-        (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) || d.width > 1024 || d.height > 1024) return d;
+        (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) || d.width > 1024 || d.height > 1024 ||
+        d.storageMode == MTLStorageModeMemoryless || d.compressionType != MTLTextureCompressionTypeLossless) return d;
     switch (d.pixelFormat) {
         case MTLPixelFormatRG32Float: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA8Unorm:
         case MTLPixelFormatRGBA8Unorm_sRGB: break;
@@ -231,6 +305,7 @@ typedef struct { id res; MTLResourceUsage usage; MTLRenderStages stages; } P2CUs
 }
 @end
 @implementation BoostPassProxy
+- (void)dealloc { diag_add(&diag_proxies, -1); }
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)s {
     return real ? [real methodSignatureForSelector:s] : [p2c_render_class instanceMethodSignatureForSelector:s];
 }
@@ -281,6 +356,8 @@ static bool p2c_set_bytes(BoostPassProxy *p, bool vertex, const void *src, NSUIn
         d = [desc copy];
         d.colorAttachments[0].loadAction = MTLLoadActionLoad;
     }
+    count_pass(cb, st);
+    diag_pass(d);
     real = ((id (*)(id, SEL, id))ORIG(o_rend))(target(cb), @selector(renderCommandEncoderWithDescriptor:), d);
     id<MTLRenderCommandEncoder> e = real;
     if (has_vp) [e setViewport:vp];
@@ -430,37 +507,37 @@ static bool p2c_prepare(id<MTLDevice> dv, Class render_class) {
     k_clear = f ? [dv newComputePipelineStateWithFunction:f error:&e] : nil;
     if (!k_clear) { boost_log("boost: small pass kernel p2c_clear failed"); return false; }
     p2c_render_class = render_class;
-    p2c_views = [NSMapTable weakToStrongObjectsMapTable];
+    p2c_views = [NSMapTable strongToStrongObjectsMapTable];
     return true;
 }
 
 // --- render pass merging ----------------------------------------------------------------------------------------------
-// The attachments of a pass that can be continued, or nil: every attachment stored, nothing special about the pass.
-static NSString *merge_sig(MTLRenderPassDescriptor *d, bool *all_load, NSUInteger *w, NSUInteger *h) {
+// The attachments of a pass that can be continued, else false: every attachment stored, nothing special about the pass.
+static bool merge_sig(MTLRenderPassDescriptor *d, MergeSig *g, bool *all_load, NSUInteger *w, NSUInteger *h) {
     if (d.visibilityResultBuffer || d.rasterizationRateMap || d.renderTargetArrayLength > 1 || d.tileWidth || d.imageblockSampleLength ||
-        d.threadgroupMemoryLength || d.sampleBufferAttachments[0].sampleBuffer) return nil;
-    NSMutableString *g = [NSMutableString string];
+        d.threadgroupMemoryLength || d.sampleBufferAttachments[0].sampleBuffer) return false;
+    memset(g, 0, sizeof *g);
     bool loads = true;
     *w = *h = 0;
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[i];
         if (!a.texture) continue;
-        if (a.resolveTexture || a.storeAction != MTLStoreActionStore) return nil;
+        if (a.resolveTexture || a.storeAction != MTLStoreActionStore) return false;
         loads &= a.loadAction == MTLLoadActionLoad;
-        [g appendFormat:@"c%lu=%p/%lu/%lu/%lu ", (unsigned long)i, (__bridge void *)a.texture, (unsigned long)a.level, (unsigned long)a.slice, (unsigned long)a.depthPlane];
+        g->at[i] = (MergeTarget){(__bridge void *)a.texture, a.level, a.slice, a.depthPlane};
         if (!*w) { *w = MAX(a.texture.width >> a.level, 1u); *h = MAX(a.texture.height >> a.level, 1u); }
     }
     MTLRenderPassAttachmentDescriptor *ds[2] = {d.depthAttachment, d.stencilAttachment};
     for (int i = 0; i < 2; i++) {
         if (!ds[i].texture) continue;
-        if (ds[i].resolveTexture || ds[i].storeAction != MTLStoreActionStore) return nil;
+        if (ds[i].resolveTexture || ds[i].storeAction != MTLStoreActionStore) return false;
         loads &= ds[i].loadAction == MTLLoadActionLoad;
-        [g appendFormat:@"%c=%p/%lu/%lu ", i ? 's' : 'd', (__bridge void *)ds[i].texture, (unsigned long)ds[i].level, (unsigned long)ds[i].slice];
+        g->at[8 + i] = (MergeTarget){(__bridge void *)ds[i].texture, ds[i].level, ds[i].slice, 0};
         if (!*w) { *w = MAX(ds[i].texture.width >> ds[i].level, 1u); *h = MAX(ds[i].texture.height >> ds[i].level, 1u); }
     }
-    if (!g.length) return nil;
+    if (!*w) return false;
     *all_load = loads;
-    return g;
+    return true;
 }
 // A continued pass starts like a new one: Metal's defaults for everything a new encoder resets.
 static void reset_state(id<MTLRenderCommandEncoder> e, NSUInteger w, NSUInteger h) {
@@ -477,7 +554,8 @@ static void reset_state(id<MTLRenderCommandEncoder> e, NSUInteger w, NSUInteger 
 }
 static void h_end(id e, SEL s) {
     IMP o = ORIG(o_end);
-    BoostSplit *st = objc_getAssociatedObject(e, K_SPLIT);
+    BoostSplit *st = state(e);
+    if (st) objc_setAssociatedObject(e, K_SPLIT, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);  // the game may keep the encoder
     if (st && st->merge_enc == e) { st->open_enc = e; return; }  // ended later, or continued
     ((void (*)(id, SEL))o)(e, s);
 }
@@ -486,33 +564,38 @@ static void h_end(id e, SEL s) {
 static id h_rend(id cb, SEL s, MTLRenderPassDescriptor *d) {
     IMP o = ORIG(o_rend);
     BoostSplit *st = state(cb);
-    if (!st) return ((id (*)(id, SEL, id))o)(cb, s, d);
+    if (!st) { diag_pass(d); return ((id (*)(id, SEL, id))o)(cb, s, d); }
     if (p2c_on && p2c_candidate(d)) {
         if (st->open_enc) flush(st);  // a pending merge cannot continue across the proxy
+        st->cut = NULL;
         BoostPassProxy *p = [BoostPassProxy alloc];
+        diag_add(&diag_proxies, 1);
         p->cb = cb;
         p->st = st;
         p->desc = [d copy];
-        if (split_at > 0 && ++st->render_passes > split_at) split(cb, st);
         return p;
     }
     if (st->cenc) flush(st);  // converted passes before this one: close their compute encoder
     bool all_load = false;
     NSUInteger w = 0, h = 0;
-    NSString *sig = merge_on ? merge_sig(d, &all_load, &w, &h) : nil;
+    MergeSig sig;
+    const bool can_merge = merge_on && merge_sig(d, &sig, &all_load, &w, &h);
     if (st->open_enc) {
-        if (sig && all_load && [sig isEqualToString:st->open_sig]) {  // continue the open pass
+        if (can_merge && all_load && !memcmp(&sig, &st->open_sig, sizeof sig)) {  // continue the open pass
             id<MTLRenderCommandEncoder> e = st->open_enc;
             st->open_enc = nil;
+            objc_setAssociatedObject(e, K_SPLIT, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             reset_state(e, w, h);
             diag_count(&diag_merged_passes);
             return e;
         }
         flush(st);
-    }
-    if (split_at > 0 && ++st->render_passes > split_at) split(cb, st);
+    } else if (st->cut && can_merge && all_load && !memcmp(&sig, &st->open_sig, sizeof sig)) diag_count(st->cut);
+    st->cut = NULL;
+    count_pass(cb, st);
+    diag_pass(d);
     id e = ((id (*)(id, SEL, id))o)(target(cb), s, d);
-    if (sig && e) {
+    if (can_merge && e) {
         st->merge_enc = e;
         st->open_sig = sig;
         objc_setAssociatedObject(e, K_SPLIT, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -546,21 +629,28 @@ static id h_comp_d(id cb, SEL s, id d) {
 }
 static id h_blit(id cb, SEL s) { IMP o = ORIG(o_blit); flush(state(cb)); return ((id (*)(id, SEL))o)(target(cb), s); }
 static id h_blit_d(id cb, SEL s, id d) { IMP o = ORIG(o_blit_d); flush(state(cb)); return ((id (*)(id, SEL, id))o)(target(cb), s, d); }
-static id h_par(id cb, SEL s, id d) { IMP o = ORIG(o_par); flush(state(cb)); return ((id (*)(id, SEL, id))o)(target(cb), s, d); }
+static id h_par(id cb, SEL s, id d) {  // one render pass, however many encoders fill it
+    IMP o = ORIG(o_par);
+    BoostSplit *st = state(cb);
+    diag_pass(d);
+    flush(st);
+    if (st) st->all_passes++;  // for the log only: it splits nothing
+    return ((id (*)(id, SEL, id))o)(target(cb), s, d);
+}
 static void h_sig_ev(id cb, SEL s, id ev, uint64_t v) { IMP o = ORIG(o_sig_ev); flush(state(cb)); ((void (*)(id, SEL, id, uint64_t))o)(target(cb), s, ev, v); }
 static void h_wait_ev(id cb, SEL s, id ev, uint64_t v) { IMP o = ORIG(o_wait_ev); flush(state(cb)); ((void (*)(id, SEL, id, uint64_t))o)(target(cb), s, ev, v); }
 static void h_present(id cb, SEL s, id d) { IMP o = ORIG(o_present); flush(state(cb)); ((void (*)(id, SEL, id))o)(target(cb), s, d); }
 static void h_present_t(id cb, SEL s, id d, CFTimeInterval t) { IMP o = ORIG(o_present_t); flush(state(cb)); ((void (*)(id, SEL, id, CFTimeInterval))o)(target(cb), s, d, t); }
 static void h_present_d(id cb, SEL s, id d, CFTimeInterval t) { IMP o = ORIG(o_present_d); flush(state(cb)); ((void (*)(id, SEL, id, CFTimeInterval))o)(target(cb), s, d, t); }
-static void h_push(id cb, SEL s, NSString *n) { IMP o = ORIG(o_push); flush(state(cb)); ((void (*)(id, SEL, id))o)(target(cb), s, n); }
-static void h_pop(id cb, SEL s) { IMP o = ORIG(o_pop); flush(state(cb)); ((void (*)(id, SEL))o)(target(cb), s); }
+static void h_push(id cb, SEL s, NSString *n) { IMP o = ORIG(o_push); flush_for(state(cb), &diag_cut_debug); ((void (*)(id, SEL, id))o)(target(cb), s, n); }
+static void h_pop(id cb, SEL s) { IMP o = ORIG(o_pop); flush_for(state(cb), &diag_cut_debug); ((void (*)(id, SEL))o)(target(cb), s); }
 static void h_wait_done(id cb, SEL s) { IMP o = ORIG(o_wait_done); flush(state(cb)); ((void (*)(id, SEL))o)(target(cb), s); }
 static void h_wait_sched(id cb, SEL s) { IMP o = ORIG(o_wait_sched); flush(state(cb)); ((void (*)(id, SEL))o)(target(cb), s); }
 // Residency sets go on the game's buffer, the part being encoded, and every part made later.
 static void h_use_res1(id cb, SEL s, id set) {
     IMP o = ORIG(o_use_res1);
     BoostSplit *st = state(cb);
-    flush(st);
+    flush_for(st, &diag_cut_residency);
     if (st && set) {
         if (!st->residency) st->residency = [NSMutableArray array];
         [st->residency addObject:set];
@@ -571,7 +661,7 @@ static void h_use_res1(id cb, SEL s, id set) {
 static void h_use_resn(id cb, SEL s, const id *sets, NSUInteger n) {
     IMP o = ORIG(o_use_resn);
     BoostSplit *st = state(cb);
-    flush(st);
+    flush_for(st, &diag_cut_residency);
     if (st) {
         if (!st->residency) st->residency = [NSMutableArray array];
         for (NSUInteger i = 0; i < n; i++)
@@ -612,11 +702,21 @@ static void h_commit(id cb, SEL s) {
         st->views = nil;
         ((void (*)(id, SEL, id))done)(cb, @selector(addCompletedHandler:), ^(id<MTLCommandBuffer> x) { (void)x; [views removeAllObjects]; });
     }
+    if (st->cur)  // the game may keep its command buffer; until the GPU is done, waiting for it means the last part
+        ((void (*)(id, SEL, id))done)(last, @selector(addCompletedHandler:), ^(id<MTLCommandBuffer> x) {
+            (void)x;
+            os_unfair_lock_lock(&cur_lk);
+            st->cur = nil;  // x holds it still
+            os_unfair_lock_unlock(&cur_lk);
+        });
+    diag_add(&diag_cbs_open, -1);
+    unsigned long most = atomic_load(&diag_most_passes);
+    while (st->all_passes > most && !atomic_compare_exchange_weak(&diag_most_passes, &most, st->all_passes)) {}
     st->committed = true;  // handlers other hooks add while committing go straight through
     ((void (*)(id, SEL))commit)(cb, @selector(commit));
     for (id<MTLCommandBuffer> p in st->parts) ((void (*)(id, SEL))commit)(p, @selector(commit));
-    if (st->cur) ((void (*)(id, SEL))commit)(st->cur, @selector(commit));
-    st->parts = nil;
+    if (last != cb) ((void (*)(id, SEL))commit)(last, @selector(commit));
+    st->parts = st->residency = nil;
 }
 
 // --- install ---------------------------------------------------------------------------------------------------------

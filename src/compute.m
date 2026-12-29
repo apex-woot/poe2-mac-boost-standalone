@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include "compute.h"
 #include "diag.h"
 #include "hooks.h"
@@ -13,10 +14,13 @@
 __thread const void *compute_caller;
 static IMP o_compute, o_compute_type;  // autoreleased returns (not new…): no BOOST_RETAINED
 static const void *game_header;
+static uintptr_t game_text;  // its __TEXT, where the calls come from
+static unsigned long game_text_size;
 
 static bool from_game(const void *ret) {
     if (compute_caller) ret = compute_caller;
-    Dl_info di;
+    if ((uintptr_t)ret - game_text < game_text_size) return true;
+    Dl_info di;  // slow (0.4 us): only for other callers
     return game_header && dladdr(ret, &di) && di.dli_fbase == game_header;
 }
 // Both originals are stored by boost_swap before their hook is published; h_compute is installed after
@@ -41,6 +45,7 @@ static id h_compute_type(id cb, SEL cmd, MTLDispatchType t) {
 void compute_install(Class cb_class) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++)
         if (_dyld_get_image_header(i)->filetype == MH_EXECUTE) { game_header = _dyld_get_image_header(i); break; }
+    if (game_header) game_text = (uintptr_t)getsegmentdata(game_header, "__TEXT", &game_text_size);
     // Order matters: the type hook first, so h_compute never finds o_compute_type unset while its swap is still to come.
     IMP typed = boost_swap(cb_class, @selector(computeCommandEncoderWithDispatchType:), (IMP)h_compute_type, &o_compute_type);
     IMP plain = boost_swap(cb_class, @selector(computeCommandEncoder), (IMP)h_compute, &o_compute);

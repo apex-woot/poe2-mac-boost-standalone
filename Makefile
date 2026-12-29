@@ -37,7 +37,7 @@ build/test/test_notchrec: tests/test_notchrec.c src/notchrec.c src/notchrec.h | 
 build/test/test_builds: tests/test_builds.c src/builds.c src/builds.h | build/test
 	clang $(ARCH) -O2 -Wall -Wextra -Werror -Isrc -o $@ tests/test_builds.c src/builds.c
 
-build/test/test_frames: tests/test_frames.m src/diag.m src/diag.h src/hooks.m src/hooks.h src/log.h | build/test
+build/test/test_frames: tests/test_frames.m src/diag.m src/diag.h src/passes.h src/hooks.m src/hooks.h src/log.h | build/test
 	clang $(ARCH) -O2 -Wall -Wextra -Werror -fobjc-arc -Isrc -o $@ tests/test_frames.m src/hooks.m -framework AppKit -framework Metal -framework QuartzCore -framework IOKit
 
 # Load-path smoke test: a hardened host with the game's bundle id must load the library and log it; a host with
@@ -69,16 +69,22 @@ compute-test: build/libpoe2boost.dylib build/test/host_compute
 # queue labelled like the game's come out right with the library on (merged, split, proxied) and off.
 build/test/host_kernels: tests/host_kernels.m src/p2c_kernels.h src/p2c_kinds.h | build/test
 	printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.GGG.PathOfExile2</string></dict></plist>' > $@.plist
-	clang $(ARCH) -Wall -Wextra -Werror -fobjc-arc -Isrc -o $@ tests/host_kernels.m -framework Foundation -framework Metal -Wl,-sectcreate,__TEXT,__info_plist,$@.plist
+	clang $(ARCH) -Wall -Wextra -Werror -fobjc-arc -Isrc -o $@ tests/host_kernels.m -framework Foundation -framework Metal -framework QuartzCore -Wl,-sectcreate,__TEXT,__info_plist,$@.plist
 	codesign -f -s - -o runtime --entitlements tests/game-entitlements.plist $@
 
-passes-test: build/libpoe2boost.dylib build/test/host_kernels
+# The library with its first sample 1 s after launch, for the log's figures.
+build/test/early/libpoe2boost.dylib: $(LIB_SRC) $(LIB_HDR) | build/test
+	mkdir -p $(@D)
+	clang $(CFLAGS) -DFIRST_SAMPLE=1.0 -DSAMPLE_SECS=2.0 -fobjc-arc -fvisibility=hidden -dynamiclib -o $@ $(LIB_SRC) $(FRAMEWORKS)
+	codesign -f -s - $@
+
+passes-test: build/libpoe2boost.dylib build/test/host_kernels build/test/early/libpoe2boost.dylib
 	@build/test/host_kernels kernels
 	@set -e; log=$(CURDIR)/build/test/phome/Library/Logs/poe2-mac-boost.log; \
 	    run() { h=$(CURDIR)/build/test/phome; rm -rf $$h; mkdir -p "$$h/Library/Logs" "$$h/Library/Application Support/poe2-mac-boost"; \
 	    if [ -n "$$1" ]; then printf '%s' "$$1" > "$$h/Library/Application Support/poe2-mac-boost/settings.json"; fi; \
 	    HOME=$$h CFFIXED_USER_HOME=$$h DYLD_INSERT_LIBRARIES=$(CURDIR)/build/libpoe2boost.dylib build/test/host_kernels passes $$2; }; \
-	    echo "  default settings:"; run '' early; \
+	    echo "  default settings:"; run '' 'early split'; \
 	    grep -q "boost: pipeline hooks on" $$log; \
 	    grep -q "boost: small passes as compute on" $$log; grep -q "boost: pass merging on (split at 64)" $$log; \
 	    echo "  ok   default: pipeline hooks, small passes and pass merging logged on"; \
@@ -90,12 +96,14 @@ passes-test: build/libpoe2boost.dylib build/test/host_kernels
 	    grep -q "boost: pipeline hooks on" $$log; \
 	    grep -q "boost: small passes as compute on" $$log; ! grep -q "boost: pass merging on" $$log; \
 	    echo "  ok   merge_passes off: only pipeline hooks and small passes logged on"; \
-	    echo "  small_passes off:"; run '{"small_passes":false}' none; \
+	    echo "  small_passes off:"; run '{"small_passes":false}' 'none split'; \
 	    ! grep -q "boost: pipeline hooks on" $$log; \
 	    ! grep -q "boost: small passes as compute on" $$log; grep -q "boost: pass merging on (split at 64)" $$log; \
 	    echo "  ok   small_passes off: only pass merging logged on"; \
 	    echo "  boost off:"; run '{"enabled":false}' none; \
 	    ! grep -q "boost: pipeline hooks on" $$log; echo "  ok   boost off: no device hooks"
+	@h=$(CURDIR)/build/test/hhome; rm -rf $$h; mkdir -p "$$h/Library/Logs" "$$h/Library/Application Support/poe2-mac-boost"; echo "  the log's figures:"; \
+	    HOME=$$h CFFIXED_USER_HOME=$$h DYLD_INSERT_LIBRARIES=$(CURDIR)/build/test/early/libpoe2boost.dylib build/test/host_kernels health
 
 # The shared launcher script, run against a plain (non-hardened) host that prints its environment.
 build/test/print_env: tests/print_env.c | build/test
